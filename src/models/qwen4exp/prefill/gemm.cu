@@ -1233,10 +1233,383 @@ f16_tiled_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K, bool aligned
     }
 }
 
+
+template <int BM, int BN>
+__global__ void __launch_bounds__((BM == 32 && BN == 64) ? 128 : 256)
+f16_vdot2_gfx103_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
+                        float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                        float beta) {
+#if defined(BASALT_HIP_GFX103)
+    using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
+    constexpr int NTH = (BM == 32 && BN == 64) ? 128 : 256;
+    constexpr int ROW_STEP = NTH / 4;
+    constexpr int MA_PASS = BM / ROW_STEP;
+    constexpr int NB_PASS = BN / ROW_STEP;
+    constexpr int SA_STR = BM + 4;
+    constexpr int SW_STR = BN + 4;
+    constexpr int RM = (BM == 128) ? 8 : 4;
+    constexpr int RN = (BN == 128) ? 8 : 4;
+
+    __shared__ __align__(16) uint32_t sa[16][SA_STR];
+    __shared__ __align__(16) uint32_t sw[16][SW_STR];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    int m_base0, m_base1, n_base0, n_base1;
+    if constexpr (BM == 32 && BN == 64) {
+        const int wm = warp >> 1;
+        const int wn = warp & 1;
+        const int tm = lane >> 3;
+        const int tn = lane & 7;
+        m_base0 = wm * 16 + tm * 4;
+        m_base1 = m_base0;
+        n_base0 = wn * 32 + tn * 4;
+        n_base1 = n_base0;
+    } else {
+        const int wm = warp >> 2;
+        const int wn = warp & 3;
+        const int tm = lane >> 2;
+        const int tn = lane & 3;
+        m_base0 = wm * (BM / 2) + tm * 4;
+        m_base1 = m_base0 + 32;
+        n_base0 = wn * 32 + tn * 4;
+        n_base1 = n_base0 + 16;
+    }
+
+    const int64_t t0 = (int64_t) blockIdx.y * BM;
+    const int64_t n0 = (int64_t) blockIdx.x * BN;
+
+    float acc[RM][RN];
+#pragma unroll
+    for (int i = 0; i < RM; ++i)
+#pragma unroll
+        for (int j = 0; j < RN; ++j)
+            acc[i][j] = 0.0f;
+
+    const int load_r = tid >> 2;
+    const int load_h = tid & 3;
+    const int load_c = load_h * 8;
+    const int base_k = load_h * 4;
+
+    auto load_a = [&](int64_t k0, uint4 vx[MA_PASS]) {
+#pragma unroll
+        for (int p = 0; p < MA_PASS; ++p) {
+            const int r = load_r + p * ROW_STEP;
+            const bool ok = (t0 + r < T) && (k0 + load_c < K);
+            vx[p] = ok ? *reinterpret_cast<const uint4*>(X + (t0 + r) * K + k0 + load_c) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto load_w = [&](int64_t k0, uint4 vw[NB_PASS]) {
+#pragma unroll
+        for (int p = 0; p < NB_PASS; ++p) {
+            const int r = load_r + p * ROW_STEP;
+            const bool ok = (n0 + r < N) && (k0 + load_c < K);
+            vw[p] = ok ? *reinterpret_cast<const uint4*>(W + (n0 + r) * K + k0 + load_c) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto store_a = [&](const uint4 vx[MA_PASS]) {
+#pragma unroll
+        for (int p = 0; p < MA_PASS; ++p) {
+            const int r = load_r + p * ROW_STEP;
+            sa[base_k + 0][r] = vx[p].x;
+            sa[base_k + 1][r] = vx[p].y;
+            sa[base_k + 2][r] = vx[p].z;
+            sa[base_k + 3][r] = vx[p].w;
+        }
+    };
+    auto store_w = [&](const uint4 vw[NB_PASS]) {
+#pragma unroll
+        for (int p = 0; p < NB_PASS; ++p) {
+            const int r = load_r + p * ROW_STEP;
+            sw[base_k + 0][r] = vw[p].x;
+            sw[base_k + 1][r] = vw[p].y;
+            sw[base_k + 2][r] = vw[p].z;
+            sw[base_k + 3][r] = vw[p].w;
+        }
+    };
+
+    if (K > 0) {
+        uint4 vx[MA_PASS], vw[NB_PASS];
+        load_a(0, vx);
+        load_w(0, vw);
+        store_a(vx);
+        store_w(vw);
+        __syncthreads();
+
+#pragma unroll 1
+        for (int64_t k0 = 0; k0 < K; k0 += 32) {
+            const bool has_nxt = (k0 + 32 < K);
+            if (has_nxt) {
+                load_a(k0 + 32, vx);
+                load_w(k0 + 32, vw);
+            }
+#pragma unroll 2
+            for (int kp = 0; kp < 16; ++kp) {
+                v2f16 va[RM], vb[RN];
+                uint4 a_u0 = *reinterpret_cast<const uint4*>(&sa[kp][m_base0]);
+                __builtin_memcpy(&va[0], &a_u0, 16);
+                if constexpr (RM == 8) {
+                    uint4 a_u1 = *reinterpret_cast<const uint4*>(&sa[kp][m_base1]);
+                    __builtin_memcpy(&va[4], &a_u1, 16);
+                }
+                uint4 b_u0 = *reinterpret_cast<const uint4*>(&sw[kp][n_base0]);
+                __builtin_memcpy(&vb[0], &b_u0, 16);
+                if constexpr (RN == 8) {
+                    uint4 b_u1 = *reinterpret_cast<const uint4*>(&sw[kp][n_base1]);
+                    __builtin_memcpy(&vb[4], &b_u1, 16);
+                }
+#pragma unroll
+                for (int i = 0; i < RM; ++i)
+#pragma unroll
+                    for (int j = 0; j < RN; ++j)
+                        { float a0 = (float)va[i][0], b0 = (float)vb[j][0], a1 = (float)va[i][1], b1 = (float)vb[j][1]; asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a0), "v"(b0)); asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a1), "v"(b1)); }
+            }
+            if (has_nxt) {
+                __syncthreads();
+                store_a(vx);
+                store_w(vw);
+                __syncthreads();
+            }
+        }
+    }
+
+    const int64_t gr0 = n0 + n_base0;
+    const int64_t gr1 = n0 + n_base1;
+    const bool vec4 = ((ldy & 3) == 0) && ((reinterpret_cast<uintptr_t>(Y) & 15u) == 0u)
+                   && (gr0 + 3 < N) && (RN == 4 || gr1 + 3 < N);
+    if (vec4 && beta == 0.0f) {
+#pragma unroll
+        for (int i = 0; i < RM; ++i) {
+            const int64_t t = t0 + (i < 4 ? (m_base0 + i) : (m_base1 + (i - 4)));
+            if (t >= T) continue;
+            float* yr = Y + t * ldy;
+            *reinterpret_cast<float4*>(yr + gr0) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+            if constexpr (RN == 8) {
+                *reinterpret_cast<float4*>(yr + gr1) = make_float4(acc[i][4], acc[i][5], acc[i][6], acc[i][7]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < RM; ++i) {
+            const int64_t t = t0 + (i < 4 ? (m_base0 + i) : (m_base1 + (i - 4)));
+            if (t >= T) continue;
+            float* yr = Y + t * ldy;
+#pragma unroll
+            for (int j = 0; j < RN; ++j) {
+                const int64_t n = n0 + (j < 4 ? (n_base0 + j) : (n_base1 + (j - 4)));
+                if (n < N) yr[n] = (beta == 0.0f) ? acc[i][j] : (acc[i][j] + beta * yr[n]);
+            }
+        }
+    }
+#else
+    (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta;
+#endif
+}
+
+template <int BM, int BN>
+__global__ void __launch_bounds__((BM == 32 && BN == 64) ? 128 : 256)
+f16_vdot2_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K) {
+#if defined(BASALT_HIP_GFX103)
+    using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
+    constexpr int NTH = (BM == 32 && BN == 64) ? 128 : 256;
+    constexpr int ROW_STEP = NTH / 4;
+    constexpr int MA_PASS = BM / ROW_STEP;
+    constexpr int NB_PASS = BN / ROW_STEP;
+    constexpr int SA_STR = BM + 4;
+    constexpr int SW_STR = BN + 4;
+    constexpr int RM = (BM == 128) ? 8 : 4;
+    constexpr int RN = (BN == 128) ? 8 : 4;
+
+    __shared__ __align__(16) uint32_t sa[16][SA_STR];
+    __shared__ __align__(16) uint32_t sw[16][SW_STR];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int by = (int) blockIdx.y;
+
+    int idx = 0;
+    for (int i = 1; i < args.n; ++i) {
+        if (by >= args.item[i].ty0) idx = i;
+    }
+    const auto& it = args.item[idx];
+    const int T = it.T;
+    const int64_t t0 = (int64_t) (by - it.ty0) * BM;
+    const int64_t n0 = (int64_t) blockIdx.x * BN;
+    const uint16_t* __restrict__ X = it.X;
+    const uint16_t* __restrict__ W = it.W;
+    float* __restrict__ Y = it.Y;
+
+    int m_base0, m_base1, n_base0, n_base1;
+    if constexpr (BM == 32 && BN == 64) {
+        const int wm = warp >> 1;
+        const int wn = warp & 1;
+        const int tm = lane >> 3;
+        const int tn = lane & 7;
+        m_base0 = wm * 16 + tm * 4;
+        m_base1 = m_base0;
+        n_base0 = wn * 32 + tn * 4;
+        n_base1 = n_base0;
+    } else {
+        const int wm = warp >> 2;
+        const int wn = warp & 3;
+        const int tm = lane >> 2;
+        const int tn = lane & 3;
+        m_base0 = wm * (BM / 2) + tm * 4;
+        m_base1 = m_base0 + 32;
+        n_base0 = wn * 32 + tn * 4;
+        n_base1 = n_base0 + 16;
+    }
+
+    float acc[RM][RN];
+#pragma unroll
+    for (int i = 0; i < RM; ++i)
+#pragma unroll
+        for (int j = 0; j < RN; ++j)
+            acc[i][j] = 0.0f;
+
+    const int load_r = tid >> 2;
+    const int load_h = tid & 3;
+    const int load_c = load_h * 8;
+    const int base_k = load_h * 4;
+
+    auto load_a = [&](int k0, uint4 vx[MA_PASS]) {
+#pragma unroll
+        for (int p = 0; p < MA_PASS; ++p) {
+            const int r = load_r + p * ROW_STEP;
+            const bool ok = (t0 + r < T) && (k0 + load_c < K);
+            vx[p] = ok ? *reinterpret_cast<const uint4*>(X + (t0 + r) * K + k0 + load_c) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto load_w = [&](int k0, uint4 vw[NB_PASS]) {
+#pragma unroll
+        for (int p = 0; p < NB_PASS; ++p) {
+            const int r = load_r + p * ROW_STEP;
+            const bool ok = (n0 + r < N) && (k0 + load_c < K);
+            vw[p] = ok ? *reinterpret_cast<const uint4*>(W + (n0 + r) * K + k0 + load_c) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto store_a = [&](const uint4 vx[MA_PASS]) {
+#pragma unroll
+        for (int p = 0; p < MA_PASS; ++p) {
+            const int r = load_r + p * ROW_STEP;
+            sa[base_k + 0][r] = vx[p].x;
+            sa[base_k + 1][r] = vx[p].y;
+            sa[base_k + 2][r] = vx[p].z;
+            sa[base_k + 3][r] = vx[p].w;
+        }
+    };
+    auto store_w = [&](const uint4 vw[NB_PASS]) {
+#pragma unroll
+        for (int p = 0; p < NB_PASS; ++p) {
+            const int r = load_r + p * ROW_STEP;
+            sw[base_k + 0][r] = vw[p].x;
+            sw[base_k + 1][r] = vw[p].y;
+            sw[base_k + 2][r] = vw[p].z;
+            sw[base_k + 3][r] = vw[p].w;
+        }
+    };
+
+    if (K > 0) {
+        uint4 vx[MA_PASS], vw[NB_PASS];
+        load_a(0, vx);
+        load_w(0, vw);
+        store_a(vx);
+        store_w(vw);
+        __syncthreads();
+
+#pragma unroll 1
+        for (int k0 = 0; k0 < K; k0 += 32) {
+            const bool has_nxt = (k0 + 32 < K);
+            if (has_nxt) {
+                load_a(k0 + 32, vx);
+                load_w(k0 + 32, vw);
+            }
+#pragma unroll 2
+            for (int kp = 0; kp < 16; ++kp) {
+                v2f16 va[RM], vb[RN];
+                uint4 a_u0 = *reinterpret_cast<const uint4*>(&sa[kp][m_base0]);
+                __builtin_memcpy(&va[0], &a_u0, 16);
+                if constexpr (RM == 8) {
+                    uint4 a_u1 = *reinterpret_cast<const uint4*>(&sa[kp][m_base1]);
+                    __builtin_memcpy(&va[4], &a_u1, 16);
+                }
+                uint4 b_u0 = *reinterpret_cast<const uint4*>(&sw[kp][n_base0]);
+                __builtin_memcpy(&vb[0], &b_u0, 16);
+                if constexpr (RN == 8) {
+                    uint4 b_u1 = *reinterpret_cast<const uint4*>(&sw[kp][n_base1]);
+                    __builtin_memcpy(&vb[4], &b_u1, 16);
+                }
+#pragma unroll
+                for (int i = 0; i < RM; ++i)
+#pragma unroll
+                    for (int j = 0; j < RN; ++j)
+                        { float a0 = (float)va[i][0], b0 = (float)vb[j][0], a1 = (float)va[i][1], b1 = (float)vb[j][1]; asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a0), "v"(b0)); asm("v_fma_f32 %0, %1, %2, %0" : "+v"(acc[i][j]) : "v"(a1), "v"(b1)); }
+            }
+            if (has_nxt) {
+                __syncthreads();
+                store_a(vx);
+                store_w(vw);
+                __syncthreads();
+            }
+        }
+    }
+
+    const int64_t gr0 = n0 + n_base0;
+    const int64_t gr1 = n0 + n_base1;
+    const bool vec4 = ((N & 3) == 0) && ((reinterpret_cast<uintptr_t>(Y) & 15u) == 0u)
+                   && (gr0 + 3 < N) && (RN == 4 || gr1 + 3 < N);
+    if (vec4) {
+#pragma unroll
+        for (int i = 0; i < RM; ++i) {
+            const int64_t t = t0 + (i < 4 ? (m_base0 + i) : (m_base1 + (i - 4)));
+            if (t >= T) continue;
+            float* yr = Y + t * N;
+            *reinterpret_cast<float4*>(yr + gr0) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+            if constexpr (RN == 8) {
+                *reinterpret_cast<float4*>(yr + gr1) = make_float4(acc[i][4], acc[i][5], acc[i][6], acc[i][7]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < RM; ++i) {
+            const int64_t t = t0 + (i < 4 ? (m_base0 + i) : (m_base1 + (i - 4)));
+            if (t >= T) continue;
+            float* yr = Y + t * N;
+#pragma unroll
+            for (int j = 0; j < RN; ++j) {
+                const int64_t n = n0 + (j < 4 ? (n_base0 + j) : (n_base1 + (j - 4)));
+                if (n < N) yr[n] = acc[i][j];
+            }
+        }
+    }
+#else
+    (void) args; (void) N; (void) K;
+#endif
+}
+
 template <bool IsBF16>
 void launch_f16_tiled_gfx103(const uint16_t* X, const uint16_t* W, float* Y,
                              int64_t T, int64_t N, int64_t K, int64_t ldy,
                              float beta, cudaStream_t s) {
+    if constexpr (!IsBF16) {
+        const bool aligned16 = ((K & 7) == 0) && (((uintptr_t) X & 15) == 0) && (((uintptr_t) W & 15) == 0);
+        if (aligned16 && K > 0) {
+            if (T <= 32) {
+                const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 31) / 32));
+                f16_vdot2_gfx103_kernel<32, 64><<<grid, 128, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
+            } else if (T <= 64) {
+                const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 63) / 64));
+                f16_vdot2_gfx103_kernel<64, 128><<<grid, 256, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
+            } else {
+                const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
+                f16_vdot2_gfx103_kernel<128, 128><<<grid, 256, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
+            }
+            return;
+        }
+    }
     const bool aligned8 = ((K & 3) == 0) && (((uintptr_t) X & 7) == 0) && (((uintptr_t) W & 7) == 0);
     if (T <= 32) {
         const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 31) / 32));
@@ -2141,6 +2514,51 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
     (void) cudaGetDevice(&dev);
     if (n > 1 && n <= 16 && hip_is_gfx103(dev) && K > 0) {
         const cudaStream_t s = (cudaStream_t) stream_;
+        bool aligned16 = (K & 7) == 0;
+        if (aligned16) {
+            for (int i = 0; i < n; ++i) {
+                if (items[i].T <= 0) continue;
+                if ((((uintptr_t) items[i].X | (uintptr_t) items[i].W) & 15u) != 0) {
+                    aligned16 = false;
+                    break;
+                }
+            }
+        }
+        if (aligned16) {
+            F16GroupItem b0[16], b1[16], b2[16];
+            int n0 = 0, n1 = 0, n2 = 0;
+            for (int i = 0; i < n; ++i) {
+                if (items[i].T <= 0) continue;
+                if (items[i].T > 64) b0[n0++] = items[i];
+                else if (items[i].T > 32) b1[n1++] = items[i];
+                else b2[n2++] = items[i];
+            }
+            auto dispatch_vdot2 = [&](const F16GroupItem* b, int nb, int bm, int bn) {
+                if (nb <= 0) return;
+                if (nb == 1) {
+                    launch_f16_tiled_gfx103<false>(b[0].X, b[0].W, b[0].Y, b[0].T, N, K, N, 0.0f, s);
+                    return;
+                }
+                F16GroupDevArgs args{};
+                args.n = nb;
+                int ty = 0;
+                for (int i = 0; i < nb; ++i) {
+                    args.item[i] = {b[i].X, b[i].W, b[i].Y, (int) b[i].T, ty};
+                    ty += (int) ((b[i].T + bm - 1) / bm);
+                }
+                const dim3 grid((unsigned) ((N + bn - 1) / bn), (unsigned) ty);
+                if (bm == 128)
+                    f16_vdot2_gfx103_grouped_kernel<128, 128><<<grid, 256, 0, s>>>(args, (int) N, (int) K);
+                else if (bm == 64)
+                    f16_vdot2_gfx103_grouped_kernel<64, 128><<<grid, 256, 0, s>>>(args, (int) N, (int) K);
+                else
+                    f16_vdot2_gfx103_grouped_kernel<32, 64><<<grid, 128, 0, s>>>(args, (int) N, (int) K);
+            };
+            dispatch_vdot2(b0, n0, 128, 128);
+            dispatch_vdot2(b1, n1, 64, 128);
+            dispatch_vdot2(b2, n2, 32, 64);
+            return;
+        }
         bool aligned8 = (K & 3) == 0;
         if (aligned8) {
             for (int i = 0; i < n; ++i) {
