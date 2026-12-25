@@ -1122,6 +1122,10 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 #pragma unroll 1
             for (int half = 0; half < 2; ++half) {
                 const uint32_t* tw = (half == 0) ? tw0 : tw1;
+                uint4 xv_cur[2] = {
+                    __ldg(xp + 16 * b + 8 * half),
+                    __ldg(xp + 16 * b + 8 * half + 1)
+                };
                 {
                     uint32_t wi[LW::NW];
 #pragma unroll
@@ -1153,16 +1157,21 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
                         sa[nxt][w_r][w_c1] = an[2];
                         sa[nxt][w_r + 8][w_c1] = an[3];
                     }
+                    uint4 xv_nxt[2];
+                    if (i < 3) {
+                        xv_nxt[0] = __ldg(xp + 16 * b + 8 * half + 2 * (i + 1));
+                        xv_nxt[1] = __ldg(xp + 16 * b + 8 * half + 2 * (i + 1) + 1);
+                    }
                     basalt::gpu::wmma_v16f16 va;
                     __builtin_memcpy(&va, va_pair, 32);
-                    uint4 xv_pair[2] = {
-                        __ldg(xp + 16 * b + 8 * half + 2 * i),
-                        __ldg(xp + 16 * b + 8 * half + 2 * i + 1)
-                    };
                     basalt::gpu::wmma_v16f16 vb;
-                    __builtin_memcpy(&vb, xv_pair, 32);
+                    __builtin_memcpy(&vb, xv_cur, 32);
                     acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, acc);
-                    if (i < 3) __builtin_amdgcn_wave_barrier();
+                    if (i < 3) {
+                        xv_cur[0] = xv_nxt[0];
+                        xv_cur[1] = xv_nxt[1];
+                        __builtin_amdgcn_wave_barrier();
+                    }
                 }
             }
 #pragma unroll

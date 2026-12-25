@@ -918,11 +918,7 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
         return v;
     };
 
-#if !BASALT_HIP_HW_FP8 && defined(BASALT_HIP_GFX11)
-    __shared__ float s_e4m3_lut[256];
-    s_e4m3_lut[tid] = hip_e4m3_to_f32_alu((std::uint8_t) tid);
-    s_e4m3_lut[tid + 128] = hip_e4m3_to_f32_alu((std::uint8_t) (tid + 128));
-#endif
+
     if constexpr (NT == 1) {
         // Single-token decode: keep all 16 lo values in registers and issue all 4 stream rows'
         // v4u32 nontemporal loads concurrently (overlapping HBM latency with LUT init on gfx11).
@@ -941,9 +937,7 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
             pks[s] = reinterpret_cast<const uint4*>(up_codes + (std::size_t) n * kHipRank)[hl];
 #endif
         }
-#if !BASALT_HIP_HW_FP8 && defined(BASALT_HIP_GFX11)
-        __syncthreads();
-#endif
+
         float g[kHipStreams];
 #pragma unroll
         for (int s = 0; s < kHipStreams; ++s) {
@@ -957,11 +951,6 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
                 float wf0, wf1, wf2, wf3;
 #if BASALT_HIP_HW_FP8
                 hip_e4m3x4_to_f32(p, wf0, wf1, wf2, wf3);
-#elif defined(BASALT_HIP_GFX11)
-                wf0 = s_e4m3_lut[p & 0xffu];
-                wf1 = s_e4m3_lut[(p >> 8) & 0xffu];
-                wf2 = s_e4m3_lut[(p >> 16) & 0xffu];
-                wf3 = s_e4m3_lut[p >> 24];
 #else
                 wf0 = hip_e4m3_to_f32_alu((std::uint8_t) (p & 0xffu));
                 wf1 = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 8) & 0xffu));
@@ -1016,11 +1005,6 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
             const std::uint32_t p = ws[q];
 #if BASALT_HIP_HW_FP8
             hip_e4m3x4_to_f32(p, wf[q * 4 + 0], wf[q * 4 + 1], wf[q * 4 + 2], wf[q * 4 + 3]);
-#elif defined(BASALT_HIP_GFX11)
-            wf[q * 4 + 0] = s_e4m3_lut[p & 0xffu];
-            wf[q * 4 + 1] = s_e4m3_lut[(p >> 8) & 0xffu];
-            wf[q * 4 + 2] = s_e4m3_lut[(p >> 16) & 0xffu];
-            wf[q * 4 + 3] = s_e4m3_lut[p >> 24];
 #else
             wf[q * 4 + 0] = hip_e4m3_to_f32_alu((std::uint8_t) (p & 0xffu));
             wf[q * 4 + 1] = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 8) & 0xffu));

@@ -94,7 +94,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     using C = Chain<CH>;
     constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
 #if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX11)
-    constexpr int TB = (T > 4 && CH > 4) ? 4 : T;
+    constexpr int TB = (T > 4 && CH >= 4) ? 4 : T;
 #else
     constexpr int TB = T > 4 ? 4 : T;
 #endif
