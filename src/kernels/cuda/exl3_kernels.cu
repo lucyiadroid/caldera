@@ -1408,6 +1408,19 @@ static bool exl3_is_gfx11_device() {
     return ok;
 }
 
+static bool exl3_is_gfx12_device() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static int cached[64] = {};
+    int v = cached[dev];
+    if (v != 0) return v > 0;
+    hipDeviceProp_t prop{};
+    bool ok = (hipGetDeviceProperties(&prop, dev) == hipSuccess) &&
+              (std::strstr(prop.gcnArchName, "gfx12") != nullptr);
+    cached[dev] = ok ? 1 : -1;
+    return ok;
+}
+
 template<int KIND>
 __device__ __forceinline__ void band_rows_pair_t1_gfx11(const uint32_t* __restrict__ tiles, int n, uint32_t mult,
                                                         uint32_t mask0, uint32_t mask1, int b0, int b1, const ActRef& x,
@@ -2517,7 +2530,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
 #endif
         {
 #if defined(__HIPCC__)
-            if (exl3_is_gfx11_device() && nb % 4 == 0 && (int) cap_entries * (nf / kHad) <= kExl3MidCntCap) {
+            if ((exl3_is_gfx11_device() || exl3_is_gfx12_device()) && nb % 4 == 0 && (int) cap_entries * (nf / kHad) <= kExl3MidCntCap) {
                 Exl3FusedEpilogue ep{ha, nullptr, swiglu_limit};
                 launch_pdl(exl3_pair_rows_v8_dev_kernel<4, 1>, grid, dim3(32 * 4), 0, s, a, ep);
                 fused_mid = true;
@@ -2564,7 +2577,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
 #endif
         {
 #if defined(__HIPCC__)
-            if (exl3_is_gfx11_device() && nb % 4 == 0 && (int) cap_entries * (ne / kHad) <= kExl3OutCntCap) {
+            if ((exl3_is_gfx11_device() || exl3_is_gfx12_device()) && nb % 4 == 0 && (int) cap_entries * (ne / kHad) <= kExl3OutCntCap) {
                 Exl3FusedEpilogue ep{{}, out, 0.f};
                 launch_pdl(exl3_pair_rows_v8_dev_kernel<4, 2>, grid, dim3(32 * 4), 0, s, d, ep);
                 fused_out = true;
