@@ -374,7 +374,7 @@ static __device__ __forceinline__ void lds_barrier_gfx11() {
 // Native RDNA3 (gfx11) FP16/BF16 WMMA v1 GEMM: Y[T, N] = beta * Y + X[T, K] * W[N, K]^T
 // Bypasses hipblasLt per-call descriptor/heuristic overhead and MT32x32x64 fallback on gfx1100.
 template <int BM, int BN, int WM, int WN, int BK = 32, bool IsBF16 = false>
-__global__ void __launch_bounds__((BM / (WM * 16)) * (BN / (WN * 16)) * 32, (BM == 128 && BN == 128 && BK == 64) ? 2 : 1)
+__global__ void __launch_bounds__((BM / (WM * 16)) * (BN / (WN * 16)) * 32, (BM == 128 && BN == 128 && BK == 64) ? 2 : ((BK == 64 && BM <= 32 && BN <= 128) ? 3 : ((BK == 64 && BM == 64 && BN == 128) ? 2 : 1)))
 f16_wmma_gfx11_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
                       float* __restrict__ Y, int T, int N, int K, int64_t ldy, float beta) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(BASALT_HIP_GFX103)
@@ -561,7 +561,7 @@ struct F16GroupDevArgs {
 // Grouped FP16 WMMA kernel for RDNA3 (gfx11): executes up to 4 experts sharing (N, K) in one launch,
 // filling all 84 CUs without shrinking tile size or paying Split-K reduction overhead.
 template <int BM, int BN, int WM, int WN, int BK = 32>
-__global__ void __launch_bounds__((BM / (WM * 16)) * (BN / (WN * 16)) * 32, (BM == 128 && BN == 128 && BK == 64) ? 2 : 1)
+__global__ void __launch_bounds__((BM / (WM * 16)) * (BN / (WN * 16)) * 32, (BM == 128 && BN == 128 && BK == 64) ? 2 : ((BK == 64 && BM <= 32 && BN <= 128) ? 3 : ((BK == 64 && BM == 64 && BN == 128) ? 2 : 1)))
 f16_wmma_gfx11_grouped_kernel(F16GroupDevArgs args, int N, int K) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(BASALT_HIP_GFX103)
 #if defined(__gfx1200__) || defined(__gfx1201__)
@@ -970,6 +970,9 @@ static void launch_wmma_gfx11(const uint16_t* X, const uint16_t* W, float* Y,
     } else if (T >= 128 && N >= 128 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 127) / 128) >= 128)) {
         const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
         f16_wmma_gfx11_kernel<128, 128, 4, 2, 64, IsBF16><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+    } else if (!is12 && T >= 64 && N >= 128 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 63) / 64) < 42)) {
+        const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64));
+        f16_wmma_gfx11_kernel<64, 64, 2, 2, 64, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
     } else if (!is12 && T >= 64 && N >= 128 && (K % 64) == 0) {
         const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 63) / 64));
         f16_wmma_gfx11_kernel<64, 128, 2, 4, 64, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
@@ -2224,6 +2227,14 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                     f16_wmma_gfx11_grouped_kernel<128, 128, 4, 2, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
                 else if (mode == 4)
                     f16_wmma_gfx11_grouped_kernel<64, 128, 2, 4, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
+                else if (mode == 5)
+                    f16_wmma_gfx11_grouped_kernel<16, 128, 1, 2, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
+                else if (mode == 6)
+                    f16_wmma_gfx11_grouped_kernel<16, 64, 1, 2, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
+                else if (mode == 7)
+                    f16_wmma_gfx11_grouped_kernel<32, 128, 1, 4, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
+                else if (mode == 8)
+                    f16_wmma_gfx11_grouped_kernel<32, 64, 1, 2, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
                 else if (mode == 1)
                     f16_wmma_gfx11_grouped_kernel<32, 32, 1, 1, 32><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
                 else if (mode == 2)
@@ -2241,10 +2252,22 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                 else
                     dispatch_bucket(b1, n1, 32, 32, 128, 1);
             }
-            if (max2 <= 16)
+            if (can128 && !is12 && hip_is_gfx11(dev)) {
+                int ty32 = 0;
+                for (int i = 0; i < n2; ++i) ty32 += (int) ((b2[i].T + 31) / 32);
+                const int gx128 = (int) ((N + 127) / 128);
+                if (max2 <= 16) {
+                    if (gx128 * n2 >= 42) dispatch_bucket(b2, n2, 16, 128, 128, 5);
+                    else dispatch_bucket(b2, n2, 16, 64, 64, 6);
+                } else {
+                    if (gx128 * ty32 >= 42) dispatch_bucket(b2, n2, 32, 128, 128, 7);
+                    else dispatch_bucket(b2, n2, 32, 64, 128, 8);
+                }
+            } else if (max2 <= 16) {
                 dispatch_bucket(b2, n2, 16, 16, 32, 3);
-            else
+            } else {
                 dispatch_bucket(b2, n2, 16, 32, 64, 2);
+            }
             return;
         }
     }
