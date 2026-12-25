@@ -61,6 +61,62 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                 // EXL3 / STQ-PAIR1: both transforms and the scale vectors go into the weights, so the inputs stay
                 // as they are. The trellis is dequantized on its own stream, so the GEMMs of the batch before still
                 // reading their half of the ring run beside it instead of ahead of it.
+                use_fp8 = prefill_is_gfx12() && (f.n_embd % 128) == 0 && (f.n_ff % 128) == 0;
+                if (use_fp8) {
+                    const auto L = basalt::kernels::exl3_expert_layout(gt, dt, f.n_embd, f.n_ff);
+                    const void* bd[kMaxDqBatch] = {blob_dev};
+                    int slots[kMaxDqBatch] = {slot};
+                    const int max_run = (slot >= 0) ? std::min(dq_batch, MMQ_GROUP) : dq_batch;
+                    int run = 1;
+                    while (run < max_run && j + (size_t) run < order.size()) {
+                        const bool next_streamed = stage_of[j + (size_t) run] >= 0;
+                        if (next_streamed != (slot >= 0)) break;
+                        const int32_t ne = order[j + (size_t) run];
+                        if (lay.gu_type(l, ne) != gt || lay.d_type(l, ne) != dt) break;
+                        const uint8_t* nb = next_streamed ? m.stage_dev[stage_of[j + (size_t) run]]
+                                                          : resident_blob(j + (size_t) run);
+                        if (nb == nullptr) break;
+                        slots[run] = next_streamed ? stage_of[j + (size_t) run] : -1;
+                        bd[run++] = nb;
+                    }
+                    if (slot >= 0 && run > 1) {
+                        for (int i = 1; i < run; ++i) cudaStreamWaitEvent(m.cs, m.copied[slots[i]], 0);
+                    }
+                    uint8_t* gu8[kMaxDqBatch];
+                    uint8_t* dn8[kMaxDqBatch];
+                    float* gus[kMaxDqBatch];
+                    float* dns[kMaxDqBatch];
+                    Gemm::Fp8W128GroupItem gu_items[kMaxDqBatch], dn_items[kMaxDqBatch];
+                    SwigluGroupItem sg_items[kMaxDqBatch];
+                    for (int i = 0; i < run; ++i) {
+                        const int32_t ei = order[j + (size_t) i];
+                        const int qi = (int) ((j + (size_t) i) % dq_slots);
+                        const int64_t o0 = m.off[(size_t) ei], ne = m.cnt[(size_t) ei];
+                        gu8[i] = reinterpret_cast<uint8_t*>(m.dq_gu[qi]);
+                        dn8[i] = reinterpret_cast<uint8_t*>(m.dq_d[qi]);
+                        gus[i] = reinterpret_cast<float*>(gu8[i] + gu_sc_off);
+                        dns[i] = reinterpret_cast<float*>(dn8[i] + dn_sc_off);
+                        gu_items[i] = {m.Xs + o0 * N, gu8[i], gus[i], m.GU + o0 * 2 * FF, ne};
+                        sg_items[i] = {m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne};
+                        dn_items[i] = {m.Hh + o0 * FF, dn8[i], dns[i], m.Dm + o0 * N, ne};
+                    }
+                    basalt::kernels::exl3_dequant_gu_fp8_multi(L, bd, gu8, gus, run, m.cs);
+                    basalt::kernels::exl3_dequant_down_fp8_multi(L, bd, dn8, dns, run, m.cs);
+                    m.gemm.fp8_w128_grouped(gu_items, run, 2 * FF, N);
+                    swiglu_interleaved_grouped(sg_items, run, m.cs);
+                    m.gemm.fp8_w128_grouped(dn_items, run, N, FF);
+                    if (slot >= 0) {
+                        const int rel = slots[run - 1];
+                        cudaEventRecord(m.used[rel], m.cs);
+                        for (int i = 0; i < run; ++i) m.used_of[slots[i]] = rel;
+                    }
+                    m.dq_of[q] = (int) j;
+                    for (int i = 1; i < run; ++i) {
+                        const int qi = (int) ((j + (size_t) i) % dq_slots);
+                        m.dq_of[qi] = -(int) (j + (size_t) i) - 2;
+                    }
+                    return true;
+                }
                 const auto L = basalt::kernels::exl3_expert_layout(gt, dt, f.n_embd, f.n_ff);
                 if (!m.dq_live) {
                     if (cudaStreamCreateWithFlags(&m.dq_s, cudaStreamNonBlocking) != cudaSuccess) return false;
