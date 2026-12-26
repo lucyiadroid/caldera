@@ -132,6 +132,65 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
 
+    if (steps == 1) {
+        uint4 wq0;
+        if (b < nb) {
+#if defined(BASALT_HIP_GFX11)
+            using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+            const v4u32 pv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(wr));
+            wq0 = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+#else
+            wq0 = *reinterpret_cast<const uint4*>(wr);
+#endif
+        }
+        pdl_launch_dependents();
+        pdl_wait();
+        constexpr int U = 4;
+        for (int j0 = warp; j0 < NC * nb; j0 += 4 * U) {
+            float gv[U], uv[U];
+#pragma unroll
+            for (int t = 0; t < U; ++t) {
+                const int j = j0 + 4 * t;
+                if (j < NC * nb) {
+                    gv[t] = gate[j * 32 + lane];
+                    uv[t] = up[j * 32 + lane];
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < U; ++t) {
+                const int j = j0 + 4 * t;
+                if (j < NC * nb) {
+                    const float gi = gv[t];
+                    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), uv[t]);
+                    float amax = fabsf(xi);
+#pragma unroll
+                    for (int mask = 16; mask; mask >>= 1) {
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+                    }
+                    const float d_raw = isfinite(amax / 127.0f) ? (amax / 127.0f) : 0.0f;
+                    const float d = __half2float(__float2half(d_raw));
+                    const float inv = d_raw > 0.0f ? (127.0f / amax) : 0.0f;
+                    int q = __float2int_rn(xi * inv);
+                    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+                    sh_qs[(size_t) j * 32 + lane] = (int8_t) (d_raw > 0.0f ? q : 0);
+                    if (lane == 0) sh_d[j] = d;
+                }
+            }
+        }
+        __syncthreads();
+        if (b < nb) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const size_t idx = (size_t) c * nb + b;
+                const int4 u = *reinterpret_cast<const int4*>(sh_qs + idx * 32 + 16 * h);
+                const int v = DP4A(int(wq0.x), u.x,
+                              DP4A(int(wq0.y), u.y,
+                              DP4A(int(wq0.z), u.z,
+                              DP4A(int(wq0.w), u.w, 0))));
+                acc[c] = fmaf(sh_d[idx], float(v), acc[c]);
+            }
+        }
+    } else {
     constexpr int B = 8;
     for (int s0 = 0; s0 < steps; s0 += B) {
         uint4 wq[B];
@@ -204,6 +263,7 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
                 }
             }
         }
+    }
     }
 
     const float sc = valid ? __ldg(scales + row) : 0.0f;
