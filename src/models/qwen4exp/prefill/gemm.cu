@@ -520,23 +520,77 @@ f16_wmma_gfx11_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict
         }
         if constexpr (NTH > 32) lds_barrier_gfx11();
     }
-    // A = As (T), B = Bs (N) => lane & 15 is n (contiguous in Y[t * ldy + n]) -> 100% coalesced 64B stores.
-#pragma unroll
-    for (int nt = 0; nt < WN; ++nt) {
-        const int n = n0 + (wn * WN + nt) * 16 + l_row;
-        if (n >= N) continue;
+#if !(defined(__gfx1200__) || defined(__gfx1201__))
+    if constexpr (BM * STR * 2 >= NW_M * NW_N * 1024) {
+        float* const ws = reinterpret_cast<float*>(As) + warp * 256;
+        const bool aligned_y = (((uintptr_t) Y & 15) == 0) && ((ldy & 3) == 0);
 #pragma unroll
         for (int mt = 0; mt < WM; ++mt) {
+            const int base_t = (wm * WM + mt) * 16;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-                const int64_t t = t0 + (wm * WM + mt) * 16 + l_half * 8 + i;
-#else
-                const int64_t t = t0 + (wm * WM + mt) * 16 + l_half + 2 * i;
+            for (int nt = 0; nt < WN; ++nt) {
+                const int base_n = (wn * WN + nt) * 16;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) ws[(l_half + 2 * i) * 16 + l_row] = acc[mt][nt][i];
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                if (t0 + base_t + 16 <= T && n0 + base_n + 16 <= N && aligned_y && beta == 0.0f) {
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        const int idx = lane + k * 32;
+                        const int r = idx >> 2, c4 = (idx & 3) * 4;
+                        *reinterpret_cast<float4*>(Y + (t0 + base_t + r) * ldy + n0 + base_n + c4) =
+                            *reinterpret_cast<const float4*>(ws + r * 16 + c4);
+                    }
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        const int idx = lane + k * 32;
+                        const int r = idx >> 2, c4 = (idx & 3) * 4;
+                        const int64_t t = t0 + base_t + r;
+                        if (t < T) {
+                            const float4 v = *reinterpret_cast<const float4*>(ws + r * 16 + c4);
+                            const int n = n0 + base_n + c4;
+                            float* const yr = Y + t * ldy + n;
+                            if (n + 3 < N) {
+                                if (beta == 0.0f && (((uintptr_t) yr & 15) == 0)) {
+                                    *reinterpret_cast<float4*>(yr) = v;
+                                } else if (beta != 0.0f) {
+                                    yr[0] += v.x; yr[1] += v.y; yr[2] += v.z; yr[3] += v.w;
+                                } else {
+                                    yr[0] = v.x; yr[1] = v.y; yr[2] = v.z; yr[3] = v.w;
+                                }
+                            } else {
+                                if (n + 0 < N) yr[0] = beta != 0.0f ? yr[0] + v.x : v.x;
+                                if (n + 1 < N) yr[1] = beta != 0.0f ? yr[1] + v.y : v.y;
+                                if (n + 2 < N) yr[2] = beta != 0.0f ? yr[2] + v.z : v.z;
+                                if (n + 3 < N) yr[3] = beta != 0.0f ? yr[3] + v.w : v.w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else
 #endif
-                if (t < T) {
-                    float* y = Y + t * ldy + n;
-                    *y = beta != 0.0f ? *y + acc[mt][nt][i] : acc[mt][nt][i];
+    {
+        // A = As (T), B = Bs (N) => lane & 15 is n (contiguous in Y[t * ldy + n]) -> 100% coalesced 64B stores.
+#pragma unroll
+        for (int nt = 0; nt < WN; ++nt) {
+            const int n = n0 + (wn * WN + nt) * 16 + l_row;
+            if (n >= N) continue;
+#pragma unroll
+            for (int mt = 0; mt < WM; ++mt) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+                    const int64_t t = t0 + (wm * WM + mt) * 16 + l_half * 8 + i;
+#else
+                    const int64_t t = t0 + (wm * WM + mt) * 16 + l_half + 2 * i;
+#endif
+                    if (t < T) {
+                        float* y = Y + t * ldy + n;
+                        *y = beta != 0.0f ? *y + acc[mt][nt][i] : acc[mt][nt][i];
+                    }
                 }
             }
         }
@@ -706,16 +760,65 @@ f16_wmma_gfx11_grouped_kernel(F16GroupDevArgs args, int N, int K) {
         }
     }
 #else
-#pragma unroll
-    for (int nt = 0; nt < WN; ++nt) {
-        const int n = n0 + (wn * WN + nt) * 16 + l_row;
-        if (n >= N) continue;
+    if constexpr (BM * STR * 2 >= NW_M * NW_N * 1024) {
+        float* const ws = reinterpret_cast<float*>(As) + warp * 256;
+        const bool aligned_y = (((uintptr_t) Y & 15) == 0) && ((N & 3) == 0);
 #pragma unroll
         for (int mt = 0; mt < WM; ++mt) {
+            const int base_t = (wm * WM + mt) * 16;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int64_t t = t0 + (wm * WM + mt) * 16 + l_half + 2 * i;
-                if (t < T) Y[t * N + n] = acc[mt][nt][i];
+            for (int nt = 0; nt < WN; ++nt) {
+                const int base_n = (wn * WN + nt) * 16;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) ws[(l_half + 2 * i) * 16 + l_row] = acc[mt][nt][i];
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                if (t0 + base_t + 16 <= T && n0 + base_n + 16 <= N && aligned_y) {
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        const int idx = lane + k * 32;
+                        const int r = idx >> 2, c4 = (idx & 3) * 4;
+                        *reinterpret_cast<float4*>(Y + (t0 + base_t + r) * N + n0 + base_n + c4) =
+                            *reinterpret_cast<const float4*>(ws + r * 16 + c4);
+                    }
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        const int idx = lane + k * 32;
+                        const int r = idx >> 2, c4 = (idx & 3) * 4;
+                        const int64_t t = t0 + base_t + r;
+                        if (t < T) {
+                            const float4 v = *reinterpret_cast<const float4*>(ws + r * 16 + c4);
+                            const int n = n0 + base_n + c4;
+                            float* const yr = Y + t * N + n;
+                            if (n + 3 < N) {
+                                if ((((uintptr_t) yr & 15) == 0)) {
+                                    *reinterpret_cast<float4*>(yr) = v;
+                                } else {
+                                    yr[0] = v.x; yr[1] = v.y; yr[2] = v.z; yr[3] = v.w;
+                                }
+                            } else {
+                                if (n + 0 < N) yr[0] = v.x;
+                                if (n + 1 < N) yr[1] = v.y;
+                                if (n + 2 < N) yr[2] = v.z;
+                                if (n + 3 < N) yr[3] = v.w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int nt = 0; nt < WN; ++nt) {
+            const int n = n0 + (wn * WN + nt) * 16 + l_row;
+            if (n >= N) continue;
+#pragma unroll
+            for (int mt = 0; mt < WM; ++mt) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int64_t t = t0 + (wm * WM + mt) * 16 + l_half + 2 * i;
+                    if (t < T) Y[t * N + n] = acc[mt][nt][i];
+                }
             }
         }
     }
@@ -970,7 +1073,7 @@ static void launch_wmma_gfx11(const uint16_t* X, const uint16_t* W, float* Y,
     } else if (T >= 128 && N >= 128 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 127) / 128) >= 128)) {
         const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
         f16_wmma_gfx11_kernel<128, 128, 4, 2, 64, IsBF16><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
-    } else if (!is12 && T >= 64 && N >= 128 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 63) / 64) < 42)) {
+    } else if (!is12 && T >= 64 && N >= 128 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 63) / 64) < 84)) {
         const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64));
         f16_wmma_gfx11_kernel<64, 64, 2, 2, 64, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
     } else if (!is12 && T >= 64 && N >= 128 && (K % 64) == 0) {
@@ -2653,6 +2756,8 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                     f16_wmma_gfx11_grouped_kernel<32, 128, 1, 4, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
                 else if (mode == 8)
                     f16_wmma_gfx11_grouped_kernel<32, 64, 1, 2, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
+                else if (mode == 9)
+                    f16_wmma_gfx11_grouped_kernel<64, 64, 2, 2, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
                 else if (mode == 1)
                     f16_wmma_gfx11_grouped_kernel<32, 32, 1, 1, 32><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
                 else if (mode == 2)
@@ -2664,21 +2769,39 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                 dispatch_bucket(b0, n0, 64, 128, 128, 4);
                 dispatch_bucket(b1, n1, 32, 32, 128, 1);
             } else {
-                dispatch_bucket(b0, n0, 128, 128, 256, 0);
-                if (can128 && hip_is_gfx11(dev))
-                    dispatch_bucket(b1, n1, 64, 128, 128, 4);
-                else
+                if (can128 && hip_is_gfx11(dev)) {
+                    const int gx128 = (int) ((N + 127) / 128);
+                    int ty128 = 0, ty64_0 = 0;
+                    for (int i = 0; i < n0; ++i) {
+                        ty128 += (int) ((b0[i].T + 127) / 128);
+                        ty64_0 += (int) ((b0[i].T + 63) / 64);
+                    }
+                    if (gx128 * ty128 >= 42)
+                        dispatch_bucket(b0, n0, 128, 128, 256, 0);
+                    else if (gx128 * ty64_0 >= 64)
+                        dispatch_bucket(b0, n0, 64, 128, 128, 4);
+                    else
+                        dispatch_bucket(b0, n0, 64, 64, 128, 9);
+                    int ty64 = 0;
+                    for (int i = 0; i < n1; ++i) ty64 += (int) ((b1[i].T + 63) / 64);
+                    if (gx128 * ty64 >= 84)
+                        dispatch_bucket(b1, n1, 64, 128, 128, 4);
+                    else
+                        dispatch_bucket(b1, n1, 64, 64, 128, 9);
+                } else {
+                    dispatch_bucket(b0, n0, 128, 128, 256, 0);
                     dispatch_bucket(b1, n1, 32, 32, 128, 1);
+                }
             }
             if (can128 && !is12 && hip_is_gfx11(dev)) {
                 int ty32 = 0;
                 for (int i = 0; i < n2; ++i) ty32 += (int) ((b2[i].T + 31) / 32);
                 const int gx128 = (int) ((N + 127) / 128);
                 if (max2 <= 16) {
-                    if (gx128 * n2 >= 42) dispatch_bucket(b2, n2, 16, 128, 128, 5);
+                    if (gx128 * n2 >= 84) dispatch_bucket(b2, n2, 16, 128, 128, 5);
                     else dispatch_bucket(b2, n2, 16, 64, 64, 6);
                 } else {
-                    if (gx128 * ty32 >= 42) dispatch_bucket(b2, n2, 32, 128, 128, 7);
+                    if (gx128 * ty32 >= 84) dispatch_bucket(b2, n2, 32, 128, 128, 7);
                     else dispatch_bucket(b2, n2, 32, 64, 128, 8);
                 }
             } else if (max2 <= 16) {
