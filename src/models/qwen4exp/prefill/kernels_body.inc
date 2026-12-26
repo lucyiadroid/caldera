@@ -1291,6 +1291,74 @@ struct SwigluIlBatch {
     uint16_t* h16[16];
     int64_t n2[16];
 };
+#if defined(__HIPCC__)
+struct SwigluIlFp8Batch {
+    const float* gu[16];
+    uint8_t* hq[16];
+    float* hs[16];
+    int64_t n_blk[16];
+};
+__global__ void swiglu_il_fp8_grouped_kernel(SwigluIlFp8Batch b, int nkb) {
+    const int idx = (int) blockIdx.y;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int64_t wb = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (wb >= b.n_blk[idx]) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t base = wb * 128 + lane * 4;
+    const float4 v0 = reinterpret_cast<const float4*>(b.gu[idx])[base / 2];
+    const float4 v1 = reinterpret_cast<const float4*>(b.gu[idx])[base / 2 + 1];
+    const float f0 = __half2float(__ushort_as_half(hf_sat(v0.x / (1.0f + __expf(-v0.x)) * v0.y)));
+    const float f1 = __half2float(__ushort_as_half(hf_sat(v0.z / (1.0f + __expf(-v0.z)) * v0.w)));
+    const float f2 = __half2float(__ushort_as_half(hf_sat(v1.x / (1.0f + __expf(-v1.x)) * v1.y)));
+    const float f3 = __half2float(__ushort_as_half(hf_sat(v1.z / (1.0f + __expf(-v1.z)) * v1.w)));
+    float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    const float inv = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+    const float q0 = fmaxf(-448.0f, fminf(448.0f, f0 * inv));
+    const float q1 = fmaxf(-448.0f, fminf(448.0f, f1 * inv));
+    const float q2 = fmaxf(-448.0f, fminf(448.0f, f2 * inv));
+    const float q3 = fmaxf(-448.0f, fminf(448.0f, f3 * inv));
+    uint32_t pk = __builtin_amdgcn_cvt_pk_fp8_f32(q0, q1, 0u, false);
+    pk = __builtin_amdgcn_cvt_pk_fp8_f32(q2, q3, pk, true);
+    *reinterpret_cast<uint32_t*>(b.hq[idx] + base) = pk;
+    if (lane == 0) b.hs[idx][wb] = amax * (1.0f / 448.0f);
+#endif
+}
+__global__ void gather_rows16_fp8_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
+                                         uint8_t* __restrict__ dst_q, float* __restrict__ dst_s,
+                                         int64_t n_blk, int nkb) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int64_t wb = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (wb >= n_blk) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t r = wb / nkb;
+    const int b = (int) (wb % nkb);
+    const int width = nkb * 128;
+    const uint2 h4 = *reinterpret_cast<const uint2*>(x + (int64_t) src[r] * width + b * 128 + lane * 4);
+    const __half* h = reinterpret_cast<const __half*>(&h4);
+    const float f0 = __half2float(h[0]), f1 = __half2float(h[1]), f2 = __half2float(h[2]), f3 = __half2float(h[3]);
+    float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    const float inv = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+    const float q0 = fmaxf(-448.0f, fminf(448.0f, f0 * inv));
+    const float q1 = fmaxf(-448.0f, fminf(448.0f, f1 * inv));
+    const float q2 = fmaxf(-448.0f, fminf(448.0f, f2 * inv));
+    const float q3 = fmaxf(-448.0f, fminf(448.0f, f3 * inv));
+    uint32_t pk = __builtin_amdgcn_cvt_pk_fp8_f32(q0, q1, 0u, false);
+    pk = __builtin_amdgcn_cvt_pk_fp8_f32(q2, q3, pk, true);
+    *reinterpret_cast<uint32_t*>(dst_q + wb * 128 + lane * 4) = pk;
+    if (lane == 0) dst_s[wb] = amax * (1.0f / 448.0f);
+#endif
+}
+#endif
 __global__ void swiglu_il_grouped_kernel(SwigluIlBatch b) {
     const int idx = (int) blockIdx.y;
     const int64_t i2 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -1868,6 +1936,40 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
     if (n <= 0) return;
     gather_rows16_kernel<<<blocks_for(n * (width / 8)), 256, 0, (cudaStream_t) stream>>>(x16, src, dst16, n, width);
     check("gather_rows16");
+}
+void swiglu_interleaved_fp8_grouped(const SwigluFp8GroupItem* items, int count, void* stream) {
+#if defined(__HIPCC__)
+    const int nkb = (int) (FF / 128);
+    for (int off = 0; off < count; off += 16) {
+        const int chunk = (count - off) < 16 ? (count - off) : 16;
+        SwigluIlFp8Batch b{};
+        int64_t max_nb = 0;
+        for (int i = 0; i < chunk; ++i) {
+            b.gu[i] = items[off + i].gu;
+            b.hq[i] = items[off + i].hq;
+            b.hs[i] = items[off + i].hs;
+            b.n_blk[i] = items[off + i].n * nkb;
+            if (b.n_blk[i] > max_nb) max_nb = b.n_blk[i];
+        }
+        if (max_nb <= 0) continue;
+        const dim3 grid((unsigned) ((max_nb + 7) / 8), (unsigned) chunk);
+        swiglu_il_fp8_grouped_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(b, nkb);
+        check("swiglu_interleaved_fp8_grouped");
+    }
+#else
+    (void) items; (void) count; (void) stream;
+#endif
+}
+void gather_rows16_fp8(const uint16_t* x16, const int32_t* src, uint8_t* dst_q, float* dst_s, int64_t n, int64_t width, void* stream) {
+#if defined(__HIPCC__)
+    if (n <= 0) return;
+    const int nkb = (int) (width / 128);
+    const int64_t n_blk = n * nkb;
+    gather_rows16_fp8_kernel<<<(unsigned) ((n_blk + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x16, src, dst_q, dst_s, n_blk, nkb);
+    check("gather_rows16_fp8");
+#else
+    (void) x16; (void) src; (void) dst_q; (void) dst_s; (void) n; (void) width; (void) stream;
+#endif
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                  int64_t T, int64_t k, void* stream) {

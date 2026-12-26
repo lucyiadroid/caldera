@@ -61,7 +61,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                 // EXL3 / STQ-PAIR1: both transforms and the scale vectors go into the weights, so the inputs stay
                 // as they are. The trellis is dequantized on its own stream, so the GEMMs of the batch before still
                 // reading their half of the ring run beside it instead of ahead of it.
-                use_fp8 = prefill_is_gfx12() && (f.n_embd % 128) == 0 && (f.n_ff % 128) == 0;
+                use_fp8 = m.fp8_acts && prefill_is_gfx12() && (f.n_embd % 128) == 0 && (f.n_ff % 128) == 0 && m.Xs_q != nullptr && m.Hh_q != nullptr;
                 if (use_fp8) {
                     const auto L = basalt::kernels::exl3_expert_layout(gt, dt, f.n_embd, f.n_ff);
                     const void* bd[kMaxDqBatch] = {blob_dev};
@@ -86,8 +86,9 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                     uint8_t* dn8[kMaxDqBatch];
                     float* gus[kMaxDqBatch];
                     float* dns[kMaxDqBatch];
-                    Gemm::Fp8W128GroupItem gu_items[kMaxDqBatch], dn_items[kMaxDqBatch];
-                    SwigluGroupItem sg_items[kMaxDqBatch];
+                    Gemm::Fp8Q128GroupItem gu_items[kMaxDqBatch], dn_items[kMaxDqBatch];
+                    SwigluFp8GroupItem sg_items[kMaxDqBatch];
+                    const int nkb_x = (int) (N / 128), nkb_h = (int) (FF / 128);
                     for (int i = 0; i < run; ++i) {
                         const int32_t ei = order[j + (size_t) i];
                         const int qi = (int) ((j + (size_t) i) % dq_slots);
@@ -96,15 +97,15 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                         dn8[i] = reinterpret_cast<uint8_t*>(m.dq_d[qi]);
                         gus[i] = reinterpret_cast<float*>(gu8[i] + gu_sc_off);
                         dns[i] = reinterpret_cast<float*>(dn8[i] + dn_sc_off);
-                        gu_items[i] = {m.Xs + o0 * N, gu8[i], gus[i], m.GU + o0 * 2 * FF, ne};
-                        sg_items[i] = {m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne};
-                        dn_items[i] = {m.Hh + o0 * FF, dn8[i], dns[i], m.Dm + o0 * N, ne};
+                        gu_items[i] = {m.Xs_q + o0 * N, m.Xs_s + o0 * nkb_x, gu8[i], gus[i], m.GU + o0 * 2 * FF, ne};
+                        sg_items[i] = {m.GU + o0 * 2 * FF, m.Hh_q + o0 * FF, m.Hh_s + o0 * nkb_h, ne};
+                        dn_items[i] = {m.Hh_q + o0 * FF, m.Hh_s + o0 * nkb_h, dn8[i], dns[i], m.Dm + o0 * N, ne};
                     }
                     basalt::kernels::exl3_dequant_gu_fp8_multi(L, bd, gu8, gus, run, m.cs);
                     basalt::kernels::exl3_dequant_down_fp8_multi(L, bd, dn8, dns, run, m.cs);
-                    m.gemm.fp8_w128_grouped(gu_items, run, 2 * FF, N);
-                    swiglu_interleaved_grouped(sg_items, run, m.cs);
-                    m.gemm.fp8_w128_grouped(dn_items, run, N, FF);
+                    m.gemm.fp8_q_w128_grouped(gu_items, run, 2 * FF, N);
+                    swiglu_interleaved_fp8_grouped(sg_items, run, m.cs);
+                    m.gemm.fp8_q_w128_grouped(dn_items, run, N, FF);
                     if (slot >= 0) {
                         const int rel = slots[run - 1];
                         cudaEventRecord(m.used[rel], m.cs);
