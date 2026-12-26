@@ -2471,6 +2471,125 @@ fp8_wmma_gfx12_grouped_kernel(Fp8W128GroupDevArgs args, int N, int K) {
             acc_tot[mi][nj] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     const int nkb = K / BK;
+    auto lds_sync = []() {
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+        __builtin_amdgcn_s_barrier_signal(-1);
+        __builtin_amdgcn_s_barrier_wait(-1);
+        asm volatile("" ::: "memory");
+    };
+
+    if constexpr (BM == 16) {
+        const int r = tid >> 3;
+        const int seg = tid & 7;
+        const int gr = m0 + r;
+        const int gn = n0 + tid;
+        const bool w_ok = gn < N;
+        const int swz_x = (seg ^ (r & 7)) * 16;
+
+        auto load_x_reg = [&](int k0, uint4& r0, uint4& r1) {
+            r0 = {0u, 0u, 0u, 0u};
+            r1 = {0u, 0u, 0u, 0u};
+            if (gr < T) {
+                const uint4* xp = reinterpret_cast<const uint4*>(it.X + (size_t) gr * K + k0 + seg * 16);
+                r0 = xp[0];
+                r1 = xp[1];
+            }
+        };
+        auto load_w_reg = [&](int kb_i, uint4 wv[8], float& wsv) {
+            if (w_ok) {
+                const uint4* wp = reinterpret_cast<const uint4*>(it.W + (size_t) gn * K + kb_i * 128);
+#pragma unroll
+                for (int u = 0; u < 8; ++u) wv[u] = wp[u];
+                wsv = it.Ws[(size_t) gn * nkb + kb_i];
+            } else {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) wv[u] = {0u, 0u, 0u, 0u};
+                wsv = 0.0f;
+            }
+        };
+        auto commit_lds = [&](const uint4& r0, const uint4& r1, const uint4 wv[8], float wsv) {
+            float amax = fmaxf(amax8_f16(r0), amax8_f16(r1));
+            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+            if (seg == 0) xs[r] = amax * (1.0f / 448.0f);
+            const float inv = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+            *reinterpret_cast<uint4*>(&As[r][swz_x]) = quant16_f16_to_fp8(r0, r1, inv);
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int swz = (u ^ (tid & 7)) * 16;
+                *reinterpret_cast<uint4*>(&Bs[tid][swz]) = wv[u];
+            }
+            ws[tid] = wsv;
+        };
+
+        if (nkb > 0) {
+            uint4 r0, r1, wv[8];
+            float wsv;
+            load_x_reg(0, r0, r1);
+            load_w_reg(0, wv, wsv);
+            commit_lds(r0, r1, wv, wsv);
+            lds_sync();
+
+            for (int kb = 0; kb < nkb; ++kb) {
+                uint4 nr0, nr1, nwv[8];
+                float nwsv = 0.0f;
+                if (kb + 1 < nkb) {
+                    load_x_reg((kb + 1) * 128, nr0, nr1);
+                    load_w_reg(kb + 1, nwv, nwsv);
+                }
+
+                fp8_g_v8f32 acc_blk[MT][NT];
+#pragma unroll
+                for (int mi = 0; mi < MT; ++mi)
+#pragma unroll
+                    for (int nj = 0; nj < NT; ++nj)
+                        acc_blk[mi][nj] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+                __builtin_amdgcn_s_setprio(1);
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    fp8_g_v2i32 a[MT], b[NT];
+#pragma unroll
+                    for (int mi = 0; mi < MT; ++mi) {
+                        const int ar = m_warp + mi * 16 + l_row;
+                        a[mi] = *reinterpret_cast<const fp8_g_v2i32*>(&As[ar][((u ^ (ar & 7)) * 16) + l_hk]);
+                    }
+#pragma unroll
+                    for (int nj = 0; nj < NT; ++nj) {
+                        const int br = n_warp + nj * 16 + l_row;
+                        b[nj] = *reinterpret_cast<const fp8_g_v2i32*>(&Bs[br][((u ^ (br & 7)) * 16) + l_hk]);
+                    }
+#pragma unroll
+                    for (int mi = 0; mi < MT; ++mi)
+#pragma unroll
+                        for (int nj = 0; nj < NT; ++nj)
+                            acc_blk[mi][nj] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a[mi], b[nj], acc_blk[mi][nj]);
+                }
+                __builtin_amdgcn_s_setprio(0);
+
+                float sw[NT];
+#pragma unroll
+                for (int nj = 0; nj < NT; ++nj) sw[nj] = ws[n_warp + nj * 16 + d_col];
+#pragma unroll
+                for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float sx = xs[m_warp + mi * 16 + d_r0 + i];
+#pragma unroll
+                        for (int nj = 0; nj < NT; ++nj)
+                            acc_tot[mi][nj][i] = fmaf(acc_blk[mi][nj][i], sx * sw[nj], acc_tot[mi][nj][i]);
+                    }
+                }
+
+                if (kb + 1 < nkb) {
+                    lds_sync();
+                    commit_lds(nr0, nr1, nwv, nwsv);
+                    lds_sync();
+                }
+            }
+        }
+    } else
     for (int kb = 0; kb < nkb; ++kb) {
         const int k0 = kb * BK;
 
