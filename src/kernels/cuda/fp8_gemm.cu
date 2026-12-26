@@ -985,7 +985,8 @@ void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
     } else if (fp8_has_wmma()) {
         const dim3 grid((g.rows + 63) / 64, (g.tokens + 63) / 64);
-        fp8_a8_gemm_wmma_kernel<0><<<grid, 256, 0, (cudaStream_t) stream>>>(
+        const int block = fp8_is_gfx12() ? 128 : 256;
+        fp8_a8_gemm_wmma_kernel<0><<<grid, block, 0, (cudaStream_t) stream>>>(
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
     } else {
         const dim3 grid((g.rows + 15) / 16, (g.tokens + 15) / 16);
@@ -1007,7 +1008,8 @@ void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
     } else if (fp8_has_wmma()) {
         const dim3 grid((g.rows + 63) / 64, (g.tokens + 63) / 64);
-        fp8_a8_gemm_wmma_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(
+        const int block = fp8_is_gfx12() ? 128 : 256;
+        fp8_a8_gemm_wmma_kernel<1><<<grid, block, 0, (cudaStream_t) stream>>>(
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
     } else {
         const dim3 grid((g.rows + 15) / 16, (g.tokens + 15) / 16);
@@ -1025,7 +1027,8 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
     } else if (fp8_has_wmma()) {
         const dim3 grid((g.rows / 2 + 31) / 32, (g.tokens + 63) / 64);
-        fp8_a8_gemm_wmma_kernel<2><<<grid, 256, 0, (cudaStream_t) stream>>>(
+        const int block = fp8_is_gfx12() ? 128 : 256;
+        fp8_a8_gemm_wmma_kernel<2><<<grid, block, 0, (cudaStream_t) stream>>>(
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
     } else {
         const dim3 grid((g.rows / 2 + 15) / 16, (g.tokens + 15) / 16);
@@ -1047,7 +1050,8 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, beta, routed);
     } else if (fp8_has_wmma()) {
         const dim3 grid((g.rows + 63) / 64, (g.tokens + 63) / 64);
-        fp8_a8_gemm_wmma_kernel<3><<<grid, 256, 0, (cudaStream_t) stream>>>(
+        const int block = fp8_is_gfx12() ? 128 : 256;
+        fp8_a8_gemm_wmma_kernel<3><<<grid, block, 0, (cudaStream_t) stream>>>(
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, beta, routed);
     } else {
         const dim3 grid((g.rows + 15) / 16, (g.tokens + 15) / 16);
