@@ -1819,7 +1819,9 @@ constexpr int kDqRow = kHad + 1;
 #endif
 constexpr int kDqHalf = kHad / 2;   // outputs a half
 constexpr int kDqT = 512;           // threads a block
-constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // the tile's rows
+constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);        // 64 KiB: full 128x128 tile
+constexpr size_t kDqSmem32 = (size_t) kDqHalf * kDqRow * sizeof(float);   // 32 KiB: 64x128 floats / 128x128 u16
+static_assert(kDqSmem32 >= (size_t) kHad * kHad * sizeof(uint16_t), "kDqSmem32 must hold 128x128 u16 staging");
 
 constexpr int kDqBatch = 16;   // experts one dequantizer launch covers
 
@@ -1884,6 +1886,126 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     extern __shared__ float sm[];   // [output of the tile][input], rows kDqRow apart
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const int kt_n = n_in / 16;
+#if defined(__HIPCC__) && !(defined(__gfx1200__) || defined(__gfx1201__))
+    if constexpr (!FP8) {
+        const int r0 = (lane & 3) * 2;
+        using LW = LaneWin<K2, N>;
+        const LW lw(lane);
+        const int kt = warp & 7;
+        const int n8_base = warp >> 3;
+        const size_t k_off = (size_t) (8 * kb + kt) * tile_stride<K2, N>();
+        float v_top[16];
+        float v_bot[16];
+#pragma unroll
+        for (int half_out = 0; half_out < 2; ++half_out) {
+            if (half_out > 0) lds_barrier_exl3_gfx11();
+            {
+                uint32_t cur_w[LW::NW];
+                {
+                    const uint32_t* tp0 = w + band_words<K2, N>(8 * nb + 4 * half_out + n8_base, kt_n) + k_off;
+#pragma unroll
+                    for (int q = 0; q < LW::NW; ++q) cur_w[q] = __ldg(tp0 + lw.idx[q]);
+                }
+#pragma unroll
+                for (int iter = 0; iter < 2; ++iter) {
+                    uint32_t nxt_w[LW::NW];
+                    if (iter == 0) {
+                        const uint32_t* tp_nxt = w + band_words<K2, N>(8 * nb + 4 * half_out + n8_base + 2, kt_n) + k_off;
+#pragma unroll
+                        for (int q = 0; q < LW::NW; ++q) nxt_w[q] = __ldg(tp_nxt + lw.idx[q]);
+                    }
+                    uint32_t st[8];
+                    lw.states(cur_w, st);
+                    const int n8_rel = n8_base + 2 * iter;
+                    const int row0 = 16 * n8_rel + (lane >> 2);
+                    const int col0 = 16 * kt + r0;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float a, c;
+                        if constexpr (N) {
+                            constexpr PairRow p = pair_row(N);
+                            const uint32_t bits = pair_bits(st[2 * i + 1], p.mult, p.rot, p.mask0, p.mask1);
+                            a = __half2float(__ushort_as_half((unsigned short) (bits & 0xffffu)));
+                            c = __half2float(__ushort_as_half((unsigned short) (bits >> 16)));
+                        } else {
+                            a = mul1(st[2 * i]);
+                            c = mul1(st[2 * i + 1]);
+                        }
+                        const int rr = row0 + (i >> 1) * 8;
+                        const int cc = col0 + (i & 1) * 8;
+                        sm[dq_sm_idx(rr, cc)] = a + c;
+                        sm[dq_sm_idx(rr, cc + 1)] = a - c;
+                    }
+                    if (iter == 0) {
+#pragma unroll
+                        for (int q = 0; q < LW::NW; ++q) cur_w[q] = nxt_w[q];
+                    }
+                }
+            }
+            lds_barrier_exl3_gfx11();
+            {
+                const int g = t >> 6;
+                const int rr = t & 63;
+                const int cc = (g & 1) + ((g >> 1) << 5);
+                float v[16];
+#pragma unroll
+                for (int m = 0; m < 16; ++m) v[m] = sm[dq_sm_idx(rr, cc + 2 * m)];
+                dq_bfly<16>(v);
+#pragma unroll
+                for (int m = 0; m < 16; ++m) sm[dq_sm_idx(rr, cc + 2 * m)] = v[m];
+            }
+            lds_barrier_exl3_gfx11();
+            {
+                const int r_base = (t >> 5) * 4;
+                const int c_base = t & 31;
+                float v[16];
+#pragma unroll
+                for (int m = 0; m < 16; ++m) v[m] = sm[dq_sm_idx(r_base + (m & 3), c_base + (m >> 2) * 32)];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) dq_bfly<4>(v + r, 4);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) dq_bfly<4>(v + 4 * c);
+#pragma unroll
+                for (int m = 0; m < 16; ++m) sm[dq_sm_idx(r_base + (m & 3), c_base + (m >> 2) * 32)] = v[m];
+            }
+            lds_barrier_exl3_gfx11();
+            {
+                const int k = t & 127, j = t >> 7;
+                float* dst_v = (half_out == 0) ? v_top : v_bot;
+#pragma unroll
+                for (int m = 0; m < 16; ++m) dst_v[m] = sm[dq_sm_idx(4 * m + j, k)];
+                dq_bfly<16>(dst_v);
+            }
+        }
+        lds_barrier_exl3_gfx11();
+        uint16_t* const sm_u16 = reinterpret_cast<uint16_t*>(sm);
+        {
+            const int k = t & 127, j = t >> 7;
+            const int c = kb * kHad + k;
+            const float sc = 0.0078125f * __half2float(suh[c]);
+#pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                const int r_loc = 4 * m + j;
+                const int r = nb * kHad + r_loc;
+                const float a = v_top[m], b = v_bot[m];
+                const float v0 = (a + b) * sc * __half2float(svh[r]);
+                const float v1 = (a - b) * sc * __half2float(svh[r + kDqHalf]);
+                sm_u16[r_loc * 128 + k] = __half_as_ushort(__float2half(v0));
+                sm_u16[(r_loc + kDqHalf) * 128 + k] = __half_as_ushort(__float2half(v1));
+            }
+        }
+        lds_barrier_exl3_gfx11();
+        constexpr int nwarps = kDqT >> 5;
+        const int c_off = kb * kHad + lane * 4;
+#pragma unroll
+        for (int r_loc = warp; r_loc < kHad; r_loc += nwarps) {
+            const uint2 packed = *reinterpret_cast<const uint2*>(sm_u16 + r_loc * 128 + lane * 4);
+            const int out_row = row_mul * (nb * kHad + r_loc) + row_add;
+            *reinterpret_cast<uint2*>(dst + (size_t) out_row * n_in + c_off) = packed;
+        }
+        return;
+    }
+#endif
     {   // the tile's 64 tiles over the warps; a lane's inputs r0, r0 + 1 and r0 + 8, r0 + 9 are stage 1's pairs
         const int r0 = (lane & 3) * 2;
 #if defined(__HIPCC__)
@@ -2132,7 +2254,11 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
 }
 
 template<int K2, int N, bool FP8 = false>
+#if defined(__HIPCC__) && !(defined(__gfx1200__) || defined(__gfx1201__))
+__global__ void __launch_bounds__(kDqT, 2) exl3_dequant_kernel(DqArgs a) {
+#else
 __global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs a) {
+#endif
     int i = 0;   // the matrix this tile belongs to (the launch's tiles are one flat list)
     while (i + 1 < a.nm && blockIdx.x >= a.m[i].base + a.m[i].blocks) ++i;
     const DqMat& M = a.m[i];
@@ -2250,12 +2376,17 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     }
     a.nm = nm;
     if (base <= 0) return;
+#if defined(__HIPCC__)
+    const size_t dq_smem = (!FP8 && !exl3_is_gfx12_device()) ? kDqSmem32 : kDqSmem;
+#else
+    constexpr size_t dq_smem = kDqSmem;
+#endif
     if (cpu::stq_pair_supported(type)) {   // PAIR1: the same launch, the pair codebook and the pair-major tile order
         switch (cpu::stq_pair_n(type)) {
 #define X(N)                                                                                        \
     case N:                                                                                         \
         set_smem<0, N, FP8>();                                                                      \
-        exl3_dequant_kernel<0, N, FP8><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);                   \
+        exl3_dequant_kernel<0, N, FP8><<<(unsigned) base, kDqT, dq_smem, s>>>(a);                   \
         break;
             STQ_PAIR_RATES(X)
 #undef X
@@ -2268,7 +2399,7 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
 #define X(K2)                                                                                 \
     case K2:                                                                                  \
         set_smem<K2, 0, FP8>();                                                               \
-        exl3_dequant_kernel<K2, 0, FP8><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);            \
+        exl3_dequant_kernel<K2, 0, FP8><<<(unsigned) base, kDqT, dq_smem, s>>>(a);            \
         break;
         EXL3_RATES(X)
 #undef X
