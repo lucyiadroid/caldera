@@ -637,7 +637,19 @@ f16_wmma_gfx11_grouped_kernel(F16GroupDevArgs args, int N, int K) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp / NW_N, wn = warp % NW_N;
     const int l_row = lane & 15, l_half = lane >> 4;
-    const int by = (int) blockIdx.y;
+    int bx = (int) blockIdx.x, by = (int) blockIdx.y;
+    if constexpr (BM >= 64 && BN >= 64) {
+        constexpr int kGrpM = 8;
+        const int ng = (int) gridDim.x, mg = (int) gridDim.y;
+        const int lin = by * ng + bx;
+        const int gsize = kGrpM * ng;
+        const int grp = lin / gsize;
+        const int first_m = grp * kGrpM;
+        const int gm = (first_m + kGrpM <= mg) ? kGrpM : (mg - first_m);
+        const int in_grp = lin - grp * gsize;
+        by = first_m + (in_grp % gm);
+        bx = in_grp / gm;
+    }
     int gi = 0;
     while (gi + 1 < args.n && by >= args.item[gi + 1].ty0) ++gi;
     const F16GroupDevItem& it = args.item[gi];
@@ -646,7 +658,7 @@ f16_wmma_gfx11_grouped_kernel(F16GroupDevArgs args, int N, int K) {
     float* __restrict__ Y = it.Y;
     const int T = it.T;
     const int64_t t0 = (int64_t) (by - it.ty0) * BM;
-    const int n0 = (int) blockIdx.x * BN;
+    const int n0 = bx * BN;
     v8f32 acc[WM][WN];
 #pragma unroll
     for (int mt = 0; mt < WM; ++mt)
