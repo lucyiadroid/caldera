@@ -1027,10 +1027,26 @@ wmma_splitk_reduce_kernel(const float* __restrict__ part, float* __restrict__ Y,
 
 bool hip_is_gfx12(int dev);
 
+static int hip_cu_count(int dev) {
+    static std::atomic<int> cache[64];
+    if (dev < 0 || dev >= 64) return 84;
+    int v = cache[dev].load(std::memory_order_relaxed);
+    if (v <= 0) {
+        int cu = 0;
+        if (cudaDeviceGetAttribute(&cu, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && cu > 0)
+            v = cu;
+        else
+            v = 84;
+        cache[dev].store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
 template <bool IsBF16>
 static void launch_wmma_gfx11(const uint16_t* X, const uint16_t* W, float* Y,
                               int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
-                              void* ws, size_t ws_bytes, cudaStream_t s, bool is12 = false) {
+                              void* ws, size_t ws_bytes, cudaStream_t s, bool is12 = false, int cu_count = 84) {
+    const int min_ctas_128 = (cu_count == 84) ? 128 : (cu_count * 3) / 2;
     auto try_splitk = [&](int bm, int bn, int nth, int gx, int gy) -> bool {
         if (!ws || K < 256) return false;
         const int tiles = gx * gy;
@@ -1064,16 +1080,16 @@ static void launch_wmma_gfx11(const uint16_t* X, const uint16_t* W, float* Y,
         const int gx = (int) ((N + 31) / 32), gy = (int) ((T + 15) / 16);
         if (try_splitk(16, 32, 64, gx, gy)) return;
         f16_wmma_gfx11_kernel<16, 32, 1, 1, 32, IsBF16><<<dim3((unsigned) gx, (unsigned) gy), 64, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
-    } else if (!is12 && T >= 96 && N >= 4096 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 127) / 128) >= 128)) {
+    } else if (!is12 && T >= 96 && N >= 4096 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 127) / 128) >= min_ctas_128)) {
         const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
         f16_wmma_gfx11_kernel<128, 128, 4, 2, 64, IsBF16><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
     } else if (is12 && T >= 64 && N >= 128 && (K % 64) == 0) {
         const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 63) / 64));
         f16_wmma_gfx11_kernel<64, 128, 2, 4, 64, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
-    } else if (T >= 128 && N >= 128 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 127) / 128) >= 128)) {
+    } else if (T >= 128 && N >= 128 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 127) / 128) >= min_ctas_128)) {
         const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
         f16_wmma_gfx11_kernel<128, 128, 4, 2, 64, IsBF16><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
-    } else if (!is12 && T >= 64 && N >= 128 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 63) / 64) < 84)) {
+    } else if (!is12 && T >= 64 && N >= 128 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 63) / 64) < cu_count)) {
         const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64));
         f16_wmma_gfx11_kernel<64, 64, 2, 2, 64, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
     } else if (!is12 && T >= 64 && N >= 128 && (K % 64) == 0) {
@@ -2258,10 +2274,11 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 && (beta == 0.0f || beta == 1.0f)) {
         const cudaStream_t s = (cudaStream_t) stream_;
         const bool is12 = hip_is_gfx12(device_);
+        const int cu = hip_cu_count(device_);
         if (type == CUDA_R_16BF)
-            launch_wmma_gfx11<true>(X, W, Y, T, N, K, ldy, beta, workspace_, ws_bytes_, s, is12);
+            launch_wmma_gfx11<true>(X, W, Y, T, N, K, ldy, beta, workspace_, ws_bytes_, s, is12, cu);
         else
-            launch_wmma_gfx11<false>(X, W, Y, T, N, K, ldy, beta, workspace_, ws_bytes_, s, is12);
+            launch_wmma_gfx11<false>(X, W, Y, T, N, K, ldy, beta, workspace_, ws_bytes_, s, is12, cu);
         return;
     }
     hip_lt_gemm((cublasLtHandle_t) lt_, (cudaDataType_t) type, N, T, K, W, X, Y, ldy, beta, workspace_, ws_bytes_,
@@ -2851,7 +2868,7 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
             auto dispatch_bucket = [&](const F16GroupItem* b, int nb, int bm, int bn, int nth, int mode) {
                 if (nb <= 0) return;
                 if (nb == 1) {
-                    launch_wmma_gfx11<false>(b[0].X, b[0].W, b[0].Y, b[0].T, N, K, N, 0.0f, workspace_, ws_bytes_, s, is12);
+                    launch_wmma_gfx11<false>(b[0].X, b[0].W, b[0].Y, b[0].T, N, K, N, 0.0f, workspace_, ws_bytes_, s, is12, hip_cu_count(dev));
                     return;
                 }
                 F16GroupDevArgs args{};
@@ -2889,21 +2906,24 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                 dispatch_bucket(b1, n1, 32, 32, 128, 1);
             } else {
                 if (can128 && hip_is_gfx11(dev)) {
+                    const int cu = hip_cu_count(dev);
+                    const int half_cu = cu / 2;
+                    const int tq_cu = (cu == 84) ? 64 : (cu * 3) / 4;
                     const int gx128 = (int) ((N + 127) / 128);
                     int ty128 = 0, ty64_0 = 0;
                     for (int i = 0; i < n0; ++i) {
                         ty128 += (int) ((b0[i].T + 127) / 128);
                         ty64_0 += (int) ((b0[i].T + 63) / 64);
                     }
-                    if (gx128 * ty128 >= 42)
+                    if (gx128 * ty128 >= half_cu)
                         dispatch_bucket(b0, n0, 128, 128, 256, 0);
-                    else if (gx128 * ty64_0 >= 64)
+                    else if (gx128 * ty64_0 >= tq_cu)
                         dispatch_bucket(b0, n0, 64, 128, 128, 4);
                     else
                         dispatch_bucket(b0, n0, 64, 64, 128, 9);
                     int ty64 = 0;
                     for (int i = 0; i < n1; ++i) ty64 += (int) ((b1[i].T + 63) / 64);
-                    if (gx128 * ty64 >= 84)
+                    if (gx128 * ty64 >= cu)
                         dispatch_bucket(b1, n1, 64, 128, 128, 4);
                     else
                         dispatch_bucket(b1, n1, 64, 64, 128, 9);
@@ -2913,14 +2933,15 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                 }
             }
             if (can128 && !is12 && hip_is_gfx11(dev)) {
+                const int cu = hip_cu_count(dev);
                 int ty32 = 0;
                 for (int i = 0; i < n2; ++i) ty32 += (int) ((b2[i].T + 31) / 32);
                 const int gx128 = (int) ((N + 127) / 128);
                 if (max2 <= 16) {
-                    if (gx128 * n2 >= 84) dispatch_bucket(b2, n2, 16, 128, 128, 5);
+                    if (gx128 * n2 >= cu) dispatch_bucket(b2, n2, 16, 128, 128, 5);
                     else dispatch_bucket(b2, n2, 16, 64, 64, 6);
                 } else {
-                    if (gx128 * ty32 >= 84) dispatch_bucket(b2, n2, 32, 128, 128, 7);
+                    if (gx128 * ty32 >= cu) dispatch_bucket(b2, n2, 32, 128, 128, 7);
                     else dispatch_bucket(b2, n2, 32, 64, 128, 8);
                 }
             } else if (max2 <= 16) {
