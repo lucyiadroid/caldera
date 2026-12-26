@@ -1886,7 +1886,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     const int kt_n = n_in / 16;
     {   // the tile's 64 tiles over the warps; a lane's inputs r0, r0 + 1 and r0 + 8, r0 + 9 are stage 1's pairs
         const int r0 = (lane & 3) * 2;
-#if defined(__HIPCC__) && !(defined(__gfx1200__) || defined(__gfx1201__))
+#if defined(__HIPCC__)
         using LW = LaneWin<K2, N>;
         const LW lw(lane);
         const int kt = warp & 7;
