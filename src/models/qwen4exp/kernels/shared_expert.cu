@@ -115,6 +115,8 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
         const float* gate, const float* up, const float* g, float* __restrict__ out,
         int n_in, int n_out) {
     extern __shared__ HipShQ81Block sh_xs[];
+    int8_t* const sh_qs = reinterpret_cast<int8_t*>(sh_xs);
+    float* const sh_d = reinterpret_cast<float*>(sh_qs + (size_t) NC * (n_in / 32) * 32);
     const int lane = threadIdx.x & 31;
     const int warp = int(threadIdx.x >> 5);
     const int row = int(blockIdx.x) * 4 + warp;
@@ -167,21 +169,17 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
                         const float gi = gv[t];
                         const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), uv[t]);
                         float amax = fabsf(xi);
-                        float sum = xi;
 #pragma unroll
                         for (int mask = 16; mask; mask >>= 1) {
                             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
-                            sum += __shfl_xor_sync(0xffffffffu, sum, mask);
                         }
-                        const float d = isfinite(amax / 127.0f) ? (amax / 127.0f) : 0.0f;
-                        const float inv = d > 0.0f ? (127.0f / amax) : 0.0f;
+                        const float d_raw = isfinite(amax / 127.0f) ? (amax / 127.0f) : 0.0f;
+                        const float d = __half2float(__float2half(d_raw));
+                        const float inv = d_raw > 0.0f ? (127.0f / amax) : 0.0f;
                         int q = __float2int_rn(xi * inv);
                         q = q < -127 ? -127 : (q > 127 ? 127 : q);
-                        sh_xs[j].qs[lane] = (int8_t) (d > 0.0f ? q : 0);
-                        if (lane == 0) {
-                            const float sv = isfinite(sum) ? sum : 0.0f;
-                            sh_xs[j].ds = __halves2half2(__float2half(d), __float2half(sv));
-                        }
+                        sh_qs[(size_t) j * 32 + lane] = (int8_t) (d_raw > 0.0f ? q : 0);
+                        if (lane == 0) sh_d[j] = d;
                     }
                 }
             }
@@ -195,13 +193,13 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 if (active) {
-                    const HipShQ81Block* xb = sh_xs + (size_t) c * nb + kb;
-                    const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
-                    const int v = DP4A(int(wq[i].x), u[0],
-                                  DP4A(int(wq[i].y), u[1],
-                                  DP4A(int(wq[i].z), u[2],
-                                  DP4A(int(wq[i].w), u[3], 0))));
-                    const float dx = __low2float(xb->ds);
+                    const size_t idx = (size_t) c * nb + kb;
+                    const int4 u = *reinterpret_cast<const int4*>(sh_qs + idx * 32 + 16 * h);
+                    const int v = DP4A(int(wq[i].x), u.x,
+                                  DP4A(int(wq[i].y), u.y,
+                                  DP4A(int(wq[i].z), u.z,
+                                  DP4A(int(wq[i].w), u.w, 0))));
+                    const float dx = sh_d[idx];
                     acc[c] = fmaf(dx, float(v), acc[c]);
                 }
             }
