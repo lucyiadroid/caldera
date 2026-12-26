@@ -289,7 +289,7 @@ hip_hc_down_inject_fast_kernel(const std::uint16_t* __restrict__ xn,
         const int row = b;
         const uint4* w16 = reinterpret_cast<const uint4*>(down_codes + (std::size_t) row * kHipTotal);
         // 256 threads * 16 bytes = 4096 bytes/iter -> 2 iterations cover all 8192 bytes!
-#if defined(BASALT_HIP_GFX103)
+#if defined(BASALT_HIP_GFX103) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #pragma unroll 1
 #else
 #pragma unroll
