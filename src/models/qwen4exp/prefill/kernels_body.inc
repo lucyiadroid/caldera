@@ -701,45 +701,10 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
     } else {
         // RDNA3 (gfx11): 512B LDS E4M3 -> FP16 LUT + prefetched loads + native FP16 WMMA v1
         extern __shared__ __align__(16) uint8_t um_smem_b[];
-        __shared__ uint16_t s_e4m3_f16[256];
         constexpr int SA_STRIDE = 40; // 32 _Float16 + 8 pad = 80B (16B aligned, avoids bank conflicts)
         _Float16* sa = reinterpret_cast<_Float16*>(um_smem_b);
         _Float16* sb = sa + UM_BM * SA_STRIDE;
         const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-        {
-            const uint32_t b = (uint32_t) tid;
-            const uint32_t s = (b & 0x80u) << 8;
-            const uint32_t em = b & 0x7Fu;
-            static constexpr uint16_t kSub[8] = {0x0000u, 0x1800u, 0x1C00u, 0x1E00u, 0x2000u, 0x2100u, 0x2200u, 0x2300u};
-            s_e4m3_f16[tid] = (em >= 8u)
-                ? static_cast<uint16_t>(s | (em == 0x7Fu ? 0x7E00u : ((em << 7) + 0x2000u)))
-                : static_cast<uint16_t>(s | kSub[em]);
-        }
-        auto lds_sync_init = []() {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-            __builtin_amdgcn_s_barrier();
-#else
-            __syncthreads();
-#endif
-        };
-        lds_sync_init();
-        auto lut_unpack = [&](uint4 v, uint16_t* dst) {
-            const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
-            uint32_t out[8];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const uint32_t q = wv[i];
-                const uint32_t h0 = s_e4m3_f16[q & 0xFFu];
-                const uint32_t h1 = s_e4m3_f16[(q >> 8) & 0xFFu];
-                const uint32_t h2 = s_e4m3_f16[(q >> 16) & 0xFFu];
-                const uint32_t h3 = s_e4m3_f16[(q >> 24) & 0xFFu];
-                out[2 * i]     = h0 | (h1 << 16);
-                out[2 * i + 1] = h2 | (h3 << 16);
-            }
-            reinterpret_cast<uint4*>(dst)[0] = make_uint4(out[0], out[1], out[2], out[3]);
-            reinterpret_cast<uint4*>(dst)[1] = make_uint4(out[4], out[5], out[6], out[7]);
-        };
         const int wm = warp & 3, wn = warp >> 2;
         const int64_t t0 = (int64_t) blockIdx.y * UM_BM;
         const int d0 = (int) blockIdx.x * UM_BD;
@@ -771,8 +736,8 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
         };
 #pragma unroll 1
         for (int kt = 0; kt < LR; kt += 32) {
-            lut_unpack(va, reinterpret_cast<uint16_t*>(sa + load_row * SA_STRIDE + load_ch * 16));
-            lut_unpack(vb, reinterpret_cast<uint16_t*>(sb + load_row * SA_STRIDE + load_ch * 16));
+            um_e4m3x16_to_f16x16(va, reinterpret_cast<uint16_t*>(sa + load_row * SA_STRIDE + load_ch * 16));
+            um_e4m3x16_to_f16x16(vb, reinterpret_cast<uint16_t*>(sb + load_row * SA_STRIDE + load_ch * 16));
             lds_sync();
             if (kt + 32 < LR) load_tile(kt + 32, va, vb);
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
