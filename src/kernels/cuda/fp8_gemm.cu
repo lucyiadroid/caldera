@@ -835,6 +835,149 @@ __global__ __launch_bounds__(128) void fp8_a8_gemm_wmma_kernel(
 #endif
 }
 
+template <int Mode>
+__global__ __launch_bounds__(256, 3) void fp8_a8_gemm_wmma_gfx11_128_kernel(
+    const uint8_t* __restrict__ x, const float* __restrict__ xs,
+    const uint8_t* __restrict__ w, const uint16_t* __restrict__ ws,
+    int rows, int k, int tokens,
+    void* __restrict__ y, const float* __restrict__ beta, const float* __restrict__ routed) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+    using fp8_v16f16 = _Float16 __attribute__((ext_vector_type(16)));
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp >> 1;      // 0..3 (32 rows of M per warp)
+    const int wn = warp & 1;       // 0..1 (64 cols of N per warp)
+
+    constexpr int kGrpM = 8;
+    const int n_grid = (int) gridDim.x;
+    const int m_grid = (int) gridDim.y;
+    const int lin = (int) blockIdx.y * n_grid + (int) blockIdx.x;
+    const int grp_sz = kGrpM * n_grid;
+    const int grp_id = lin / grp_sz;
+    const int first_m = grp_id * kGrpM;
+    const int m_in_grp = min(m_grid - first_m, kGrpM);
+    const int in_grp = lin % grp_sz;
+    const int m0 = (first_m + (in_grp % m_in_grp)) * 128;
+    const int n0 = (in_grp / m_in_grp) * 128;
+
+    alignas(16) __shared__ _Float16 sa[128][40];
+    alignas(16) __shared__ _Float16 sw[128][40];
+    __shared__ uint16_t s_e4m3_f16[256];
+    s_e4m3_f16[tid] = fp8_e4m3_to_f16_bits(static_cast<uint8_t>(tid));
+    lds_barrier_fp8_gfx11();
+    auto lut_unpack = [&](uint4 v, uint16_t* dst) {
+        const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
+        uint32_t out[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t q = wv[i];
+            const uint32_t h0 = s_e4m3_f16[q & 0xFFu];
+            const uint32_t h1 = s_e4m3_f16[(q >> 8) & 0xFFu];
+            const uint32_t h2 = s_e4m3_f16[(q >> 16) & 0xFFu];
+            const uint32_t h3 = s_e4m3_f16[(q >> 24) & 0xFFu];
+            out[2 * i]     = h0 | (h1 << 16);
+            out[2 * i + 1] = h2 | (h3 << 16);
+        }
+        *reinterpret_cast<uint4*>(dst)     = make_uint4(out[0], out[1], out[2], out[3]);
+        *reinterpret_cast<uint4*>(dst + 8) = make_uint4(out[4], out[5], out[6], out[7]);
+    };
+
+    fp8_v8f32 acc[2][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int nj = 0; nj < 4; ++nj)
+            acc[mi][nj] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const int l_row = lane & 15;
+    const int d_half = lane >> 4;
+    const int load_r = tid >> 1;
+    const int load_c = (tid & 1) * 16;
+
+    const int gt = m0 + load_r;
+    const int gr = n0 + load_r;
+    const bool full_m = (m0 + 128 <= tokens);
+    const bool full_n = (n0 + 128 <= rows);
+
+    auto load_tile = [&](int k0, uint4& vx, uint4& vw) {
+        const bool k_ok = (k0 + load_c < k);
+        vx = ((full_m || gt < tokens) && k_ok)
+            ? *reinterpret_cast<const uint4*>(x + (int64_t) gt * k + k0 + load_c)
+            : make_uint4(0u, 0u, 0u, 0u);
+        vw = ((full_n || gr < rows) && k_ok)
+            ? *reinterpret_cast<const uint4*>(w + (int64_t) gr * k + k0 + load_c)
+            : make_uint4(0u, 0u, 0u, 0u);
+    };
+
+    uint4 vx, vw;
+    if (k > 0) load_tile(0, vx, vw);
+    for (int k0 = 0; k0 < k; k0 += 32) {
+        lut_unpack(vx, reinterpret_cast<uint16_t*>(&sa[load_r][load_c]));
+        lut_unpack(vw, reinterpret_cast<uint16_t*>(&sw[load_r][load_c]));
+        lds_barrier_fp8_gfx11();
+        if (k0 + 32 < k) load_tile(k0 + 32, vx, vw);
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+        __builtin_amdgcn_s_setprio(1);
+#endif
+#pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            fp8_v16f16 b[4];
+#pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                b[nj] = *reinterpret_cast<const fp8_v16f16*>(&sw[wn * 64 + nj * 16 + l_row][ks]);
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const fp8_v16f16 a_frag = *reinterpret_cast<const fp8_v16f16*>(&sa[wm * 32 + mi * 16 + l_row][ks]);
+#pragma unroll
+                for (int nj = 0; nj < 4; ++nj) {
+                    acc[mi][nj] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b[nj], acc[mi][nj]);
+                }
+            }
+        }
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+        __builtin_amdgcn_s_setprio(0);
+#endif
+        lds_barrier_fp8_gfx11();
+    }
+
+    float sc_w[4];
+    int gr_c[4];
+#pragma unroll
+    for (int nj = 0; nj < 4; ++nj) {
+        gr_c[nj] = n0 + wn * 64 + nj * 16 + l_row;
+        sc_w[nj] = (gr_c[nj] < rows) ? f32_from_bf16(ws[gr_c[nj]]) : 0.0f;
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int gt_o = m0 + wm * 32 + mi * 16 + d_half + 2 * i;
+            if (gt_o >= tokens) continue;
+            const float sc_x = xs[gt_o];
+            const float bt = (Mode == 3) ? beta[gt_o] : 0.0f;
+#pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                const int gr_o = gr_c[nj];
+                if (gr_o < rows) {
+                    const float v0 = acc[mi][nj][i] * sc_x * sc_w[nj];
+                    const int64_t idx = (int64_t) gt_o * rows + gr_o;
+                    if constexpr (Mode == 0) {
+                        reinterpret_cast<uint16_t*>(y)[idx] = bf16_from_f32(v0);
+                    } else if constexpr (Mode == 1) {
+                        reinterpret_cast<float*>(y)[idx] = v0;
+                    } else if constexpr (Mode == 3) {
+                        const float loc = routed ? routed[idx] : 0.0f;
+                        reinterpret_cast<float*>(y)[idx] = fmaf(bt, v0, loc);
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
 void check_hip(const Fp8A8Gemm& g) {
     if (g.x == nullptr || g.x_scales == nullptr || g.w == nullptr || g.w_scales == nullptr || g.tokens <= 0 ||
         g.k % 32 != 0 || g.rows <= 0) {
@@ -862,6 +1005,10 @@ void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
         const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
         fp8_a8_gemm_wmma_gfx12_kernel<0><<<grid, 256, 0, (cudaStream_t) stream>>>(
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
+    } else if (fp8_has_wmma() && g.tokens >= 64 && g.rows >= 64) {
+        const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
+        fp8_a8_gemm_wmma_gfx11_128_kernel<0><<<grid, 256, 0, (cudaStream_t) stream>>>(
+            g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
     } else if (fp8_has_wmma()) {
         const dim3 grid((g.rows + 63) / 64, (g.tokens + 63) / 64);
         fp8_a8_gemm_wmma_kernel<0><<<grid, 128, 0, (cudaStream_t) stream>>>(
@@ -879,6 +1026,10 @@ void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
     if (fp8_is_gfx12() && g.tokens >= 64 && g.rows >= 64) {
         const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
         fp8_a8_gemm_wmma_gfx12_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(
+            g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
+    } else if (fp8_has_wmma() && g.tokens >= 64 && g.rows >= 64) {
+        const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
+        fp8_a8_gemm_wmma_gfx11_128_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
     } else if (fp8_has_wmma()) {
         const dim3 grid((g.rows + 63) / 64, (g.tokens + 63) / 64);
@@ -915,6 +1066,10 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
     if (fp8_is_gfx12() && g.tokens >= 64 && g.rows >= 64) {
         const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
         fp8_a8_gemm_wmma_gfx12_kernel<3><<<grid, 256, 0, (cudaStream_t) stream>>>(
+            g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, beta, routed);
+    } else if (fp8_has_wmma() && g.tokens >= 64 && g.rows >= 64) {
+        const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
+        fp8_a8_gemm_wmma_gfx11_128_kernel<3><<<grid, 256, 0, (cudaStream_t) stream>>>(
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, beta, routed);
     } else if (fp8_has_wmma()) {
         const dim3 grid((g.rows + 63) / 64, (g.tokens + 63) / 64);

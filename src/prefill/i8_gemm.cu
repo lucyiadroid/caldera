@@ -870,6 +870,74 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
             }
         }
     }
+#elif defined(BASALT_HIP_GFX11)
+    const int d_half = lane >> 4;
+    float ws_arr[4];
+#pragma unroll
+    for (int nj = 0; nj < 4; ++nj) {
+        const int64_t r = n0 + wn * 64 + nj * 16 + d_col;
+        ws_arr[nj] = (r < w_rows) ? w_scales[r] : 0.0f;
+    }
+    float* const ws = reinterpret_cast<float*>(sa) + warp * 256;
+    const bool aligned4 = ((ld_dst & 3) == 0) &&
+        ((epi == (int) Epilogue::StoreBF16) ? (((uintptr_t) dst & 7) == 0) : (((uintptr_t) dst & 15) == 0));
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int base_t = wm * 32 + mi * 16;
+        float as_arr[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int64_t t = m0 + base_t + d_half + 2 * i;
+            as_arr[i] = (t < tokens) ? a_scales[t] : 0.0f;
+        }
+#pragma unroll
+        for (int nj = 0; nj < 4; ++nj) {
+            const int base_n = wn * 64 + nj * 16;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                ws[(d_half + 2 * i) * 16 + d_col] = (float) acc[mi][nj][i] * as_arr[i] * ws_arr[nj];
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            if (m0 + base_t + 16 <= tokens && n0 + base_n + 16 <= w_rows && aligned4) {
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int idx = lane + k * 32;
+                    const int r = idx >> 2, c4 = (idx & 3) * 4;
+                    const float4 v = *reinterpret_cast<const float4*>(ws + r * 16 + c4);
+                    const int64_t out_idx = (m0 + base_t + r) * ld_dst + n0 + base_n + c4;
+                    if (epi == (int) Epilogue::Store) {
+                        *reinterpret_cast<float4*>(static_cast<float*>(dst) + out_idx) = v;
+                    } else if (epi == (int) Epilogue::Add) {
+                        float4* const p = reinterpret_cast<float4*>(static_cast<float*>(dst) + out_idx);
+                        float4 cur = *p;
+                        cur.x += v.x; cur.y += v.y; cur.z += v.z; cur.w += v.w;
+                        *p = cur;
+                    } else {
+                        const uint32_t b0 = (uint32_t) basalt::kernels::bf16_from_f32(v.x) |
+                                            ((uint32_t) basalt::kernels::bf16_from_f32(v.y) << 16);
+                        const uint32_t b1 = (uint32_t) basalt::kernels::bf16_from_f32(v.z) |
+                                            ((uint32_t) basalt::kernels::bf16_from_f32(v.w) << 16);
+                        *reinterpret_cast<uint2*>(static_cast<uint16_t*>(dst) + out_idx) = make_uint2(b0, b1);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int idx = lane + k * 32;
+                    const int r = idx >> 2, c4 = (idx & 3) * 4;
+                    const int64_t t = m0 + base_t + r;
+                    if (t < tokens) {
+                        const float4 v = *reinterpret_cast<const float4*>(ws + r * 16 + c4);
+                        const int64_t n = n0 + base_n + c4;
+                        if (n + 0 < w_rows) store_epilogue(dst, ld_dst, epi, t, n + 0, v.x);
+                        if (n + 1 < w_rows) store_epilogue(dst, ld_dst, epi, t, n + 1, v.y);
+                        if (n + 2 < w_rows) store_epilogue(dst, ld_dst, epi, t, n + 2, v.z);
+                        if (n + 3 < w_rows) store_epilogue(dst, ld_dst, epi, t, n + 3, v.w);
+                    }
+                }
+            }
+        }
+    }
 #else
     const int d_half = lane >> 4;
     float ws_arr[4];

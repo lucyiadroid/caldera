@@ -1361,12 +1361,24 @@ __global__ void gather_rows16_fp8_kernel(const uint16_t* __restrict__ x, const i
 #endif
 __global__ void swiglu_il_grouped_kernel(SwigluIlBatch b) {
     const int idx = (int) blockIdx.y;
-    const int64_t i2 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i2 >= b.n2[idx]) return;
-    const float4 v = reinterpret_cast<const float4*>(b.gu[idx])[i2];
-    const uint16_t h0 = hf_sat(v.x / (1.0f + __expf(-v.x)) * v.y);
-    const uint16_t h1 = hf_sat(v.z / (1.0f + __expf(-v.z)) * v.w);
-    reinterpret_cast<uint32_t*>(b.h16[idx])[i2] = (uint32_t) h0 | ((uint32_t) h1 << 16);
+    const int64_t n2 = b.n2[idx];
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t i2 = i4 * 2;
+    if (i2 + 1 < n2) {
+        const float4 v0 = reinterpret_cast<const float4*>(b.gu[idx])[i2];
+        const float4 v1 = reinterpret_cast<const float4*>(b.gu[idx])[i2 + 1];
+        const uint16_t h0 = hf_sat(v0.x / (1.0f + __expf(-v0.x)) * v0.y);
+        const uint16_t h1 = hf_sat(v0.z / (1.0f + __expf(-v0.z)) * v0.w);
+        const uint16_t h2 = hf_sat(v1.x / (1.0f + __expf(-v1.x)) * v1.y);
+        const uint16_t h3 = hf_sat(v1.z / (1.0f + __expf(-v1.z)) * v1.w);
+        reinterpret_cast<uint2*>(b.h16[idx])[i4] =
+            make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+    } else if (i2 < n2) {
+        const float4 v = reinterpret_cast<const float4*>(b.gu[idx])[i2];
+        const uint16_t h0 = hf_sat(v.x / (1.0f + __expf(-v.x)) * v.y);
+        const uint16_t h1 = hf_sat(v.z / (1.0f + __expf(-v.z)) * v.w);
+        reinterpret_cast<uint32_t*>(b.h16[idx])[i2] = (uint32_t) h0 | ((uint32_t) h1 << 16);
+    }
 }
 // fp16(silu(g) * u), saturated (hf_sat), of one row (a block of 128 threads), straight into the row of an int8 plane
 // (prefill/i8_rows.cuh), as i8::quantize of those FP16 rows would write it
@@ -1895,7 +1907,7 @@ void swiglu_interleaved_grouped(const SwigluGroupItem* items, int count, void* s
             if (b.n2[i] > max_n2) max_n2 = b.n2[i];
         }
         if (max_n2 <= 0) continue;
-        const dim3 grid(blocks_for(max_n2), (unsigned) chunk);
+        const dim3 grid(blocks_for((max_n2 + 1) / 2), (unsigned) chunk);
         swiglu_il_grouped_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(b);
         check("swiglu_interleaved_grouped");
     }

@@ -374,7 +374,7 @@ static __device__ __forceinline__ void lds_barrier_gfx11() {
 // Native RDNA3 (gfx11) FP16/BF16 WMMA v1 GEMM: Y[T, N] = beta * Y + X[T, K] * W[N, K]^T
 // Bypasses hipblasLt per-call descriptor/heuristic overhead and MT32x32x64 fallback on gfx1100.
 template <int BM, int BN, int WM, int WN, int BK = 32, bool IsBF16 = false>
-__global__ void __launch_bounds__((BM / (WM * 16)) * (BN / (WN * 16)) * 32, (BM == 128 && BN == 128 && BK == 64) ? 2 : ((BK == 64 && BM <= 32 && BN <= 128) ? 3 : ((BK == 64 && BM == 64 && BN == 128) ? 2 : 1)))
+__global__ void __launch_bounds__((BM / (WM * 16)) * (BN / (WN * 16)) * 32, (BM == 128 && BN == 128 && BK == 64) ? 2 : ((BK == 64 && BM <= 32 && BN <= 128) ? 3 : ((BK == 64 && BM == 64 && BN == 64) ? 3 : ((BK == 64 && BM == 64 && BN == 128) ? 2 : 1))))
 f16_wmma_gfx11_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
                       float* __restrict__ Y, int T, int N, int K, int64_t ldy, float beta) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(BASALT_HIP_GFX103)
@@ -615,7 +615,7 @@ struct F16GroupDevArgs {
 // Grouped FP16 WMMA kernel for RDNA3 (gfx11): executes up to 4 experts sharing (N, K) in one launch,
 // filling all 84 CUs without shrinking tile size or paying Split-K reduction overhead.
 template <int BM, int BN, int WM, int WN, int BK = 32>
-__global__ void __launch_bounds__((BM / (WM * 16)) * (BN / (WN * 16)) * 32, (BM == 128 && BN == 128 && BK == 64) ? 2 : ((BK == 64 && BM <= 32 && BN <= 128) ? 3 : ((BK == 64 && BM == 64 && BN == 128) ? 2 : 1)))
+__global__ void __launch_bounds__((BM / (WM * 16)) * (BN / (WN * 16)) * 32, (BM == 128 && BN == 128 && BK == 64) ? 2 : ((BK == 64 && BM <= 32 && BN <= 128) ? 3 : ((BK == 64 && BM == 64 && BN == 64) ? 3 : ((BK == 64 && BM == 64 && BN == 128) ? 2 : 1))))
 f16_wmma_gfx11_grouped_kernel(F16GroupDevArgs args, int N, int K) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(BASALT_HIP_GFX103)
 #if defined(__gfx1200__) || defined(__gfx1201__)
@@ -1076,6 +1076,9 @@ static void launch_wmma_gfx11(const uint16_t* X, const uint16_t* W, float* Y,
         const int gx = (int) ((N + 15) / 16);
         if (try_splitk(16, 16, 32, gx, 1)) return;
         f16_wmma_gfx11_kernel<16, 16, 1, 1, 32, IsBF16><<<dim3((unsigned) gx, 1u), 32, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+    } else if (!is12 && T > 32 && T <= 64 && N >= 128 && (K % 64) == 0 && (((N + 63) / 64) * ((T + 31) / 32) >= 64)) {
+        const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 31) / 32));
+        f16_wmma_gfx11_kernel<32, 64, 1, 2, 64, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
     } else if (T <= 64) {
         const int gx = (int) ((N + 31) / 32), gy = (int) ((T + 15) / 16);
         if (try_splitk(16, 32, 64, gx, gy)) return;
@@ -3207,7 +3210,7 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
             } else {
                 if (can128 && hip_is_gfx11(dev)) {
                     const int cu = hip_cu_count(dev);
-                    const int half_cu = cu / 2;
+                    const int min_b0_128 = (cu >= 84) ? cu : (cu / 2);
                     const int tq_cu = (cu == 84) ? 64 : (cu * 3) / 4;
                     const int gx128 = (int) ((N + 127) / 128);
                     int ty128 = 0, ty64_0 = 0;
@@ -3215,7 +3218,7 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                         ty128 += (int) ((b0[i].T + 127) / 128);
                         ty64_0 += (int) ((b0[i].T + 63) / 64);
                     }
-                    if (gx128 * ty128 >= half_cu)
+                    if (gx128 * ty128 >= min_b0_128)
                         dispatch_bucket(b0, n0, 128, 128, 256, 0);
                     else if (gx128 * ty64_0 >= tq_cu)
                         dispatch_bucket(b0, n0, 64, 128, 128, 4);
