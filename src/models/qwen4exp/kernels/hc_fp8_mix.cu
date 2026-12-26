@@ -281,6 +281,11 @@ hip_hc_down_inject_fast_kernel(const std::uint16_t* __restrict__ xn,
     for (int ti = 0; ti < kArr; ++ti) acc[ti] = 0.0f;
 
     if (b < kHipRank) {
+#if !BASALT_HIP_HW_FP8
+        __shared__ float s_e4m3[256];
+        s_e4m3[tid] = hip_e4m3_to_f32_alu((std::uint8_t) tid);
+        __syncthreads();
+#endif
         const int row = b;
         const uint4* w16 = reinterpret_cast<const uint4*>(down_codes + (std::size_t) row * kHipTotal);
         // 256 threads * 16 bytes = 4096 bytes/iter -> 2 iterations cover all 8192 bytes!
@@ -306,10 +311,10 @@ hip_hc_down_inject_fast_kernel(const std::uint16_t* __restrict__ xn,
 #if BASALT_HIP_HW_FP8
                 hip_e4m3x4_to_f32(p, wf[q * 4 + 0], wf[q * 4 + 1], wf[q * 4 + 2], wf[q * 4 + 3]);
 #else
-                wf[q * 4 + 0] = hip_e4m3_to_f32_alu((std::uint8_t) (p & 0xffu));
-                wf[q * 4 + 1] = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 8) & 0xffu));
-                wf[q * 4 + 2] = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 16) & 0xffu));
-                wf[q * 4 + 3] = hip_e4m3_to_f32_alu((std::uint8_t) (p >> 24));
+                wf[q * 4 + 0] = s_e4m3[p & 0xffu];
+                wf[q * 4 + 1] = s_e4m3[(p >> 8) & 0xffu];
+                wf[q * 4 + 2] = s_e4m3[(p >> 16) & 0xffu];
+                wf[q * 4 + 3] = s_e4m3[p >> 24];
 #endif
             }
             const int k = j * 16;
@@ -940,13 +945,20 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
         return;
     }
 
-    __shared__ float s_lo[kArr][kHipRank];
+#if !BASALT_HIP_HW_FP8
+    __shared__ float s_e4m3[256];
+    s_e4m3[tid] = hip_e4m3_to_f32_alu((std::uint8_t) tid);
+    s_e4m3[tid + 128] = hip_e4m3_to_f32_alu((std::uint8_t) (tid + 128));
+#endif
+    __shared__ float s_lo[kArr][16][20];
+    const int hl_st = tid >> 3;
+    const int off_st = (tid & 7) << 1;
 #pragma unroll
     for (int ti = 0; ti < kArr; ++ti) {
         if (NT == 0 && ti >= nt) break;
         const float2 v = reinterpret_cast<const float2*>(lo + (std::size_t) (t0 + ti) * kHipRank)[tid];
-        s_lo[ti][tid * 2 + 0] = v.x;
-        s_lo[ti][tid * 2 + 1] = v.y;
+        s_lo[ti][hl_st][off_st + 0] = v.x;
+        s_lo[ti][hl_st][off_st + 1] = v.y;
     }
     __syncthreads();
 
@@ -969,17 +981,17 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
 #if BASALT_HIP_HW_FP8
             hip_e4m3x4_to_f32(p, wf[q * 4 + 0], wf[q * 4 + 1], wf[q * 4 + 2], wf[q * 4 + 3]);
 #else
-            wf[q * 4 + 0] = hip_e4m3_to_f32_alu((std::uint8_t) (p & 0xffu));
-            wf[q * 4 + 1] = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 8) & 0xffu));
-            wf[q * 4 + 2] = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 16) & 0xffu));
-            wf[q * 4 + 3] = hip_e4m3_to_f32_alu((std::uint8_t) (p >> 24));
+            wf[q * 4 + 0] = s_e4m3[p & 0xffu];
+            wf[q * 4 + 1] = s_e4m3[(p >> 8) & 0xffu];
+            wf[q * 4 + 2] = s_e4m3[(p >> 16) & 0xffu];
+            wf[q * 4 + 3] = s_e4m3[p >> 24];
 #endif
         }
         const float scale = hip_bf16_to_f32(up_scales[n]);
 #pragma unroll
         for (int ti = 0; ti < kArr; ++ti) {
             if (NT == 0 && ti >= nt) break;
-            const float4* lp = reinterpret_cast<const float4*>(&s_lo[ti][k]);
+            const float4* lp = reinterpret_cast<const float4*>(&s_lo[ti][hl][0]);
             const float4 l0 = lp[0], l1 = lp[1], l2 = lp[2], l3 = lp[3];
             float a = wf[0] * l0.x;
             a = fmaf(wf[1], l0.y, a);  a = fmaf(wf[2], l0.z, a);  a = fmaf(wf[3], l0.w, a);
